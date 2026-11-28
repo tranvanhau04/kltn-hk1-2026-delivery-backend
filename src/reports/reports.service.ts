@@ -261,6 +261,10 @@ export class ReportsService {
         throw new NotFoundException('Không tìm thấy ca làm việc');
       }
 
+      if (shift.status === ShiftStatus.OPEN) {
+        throw new BadRequestException('Chỉ có thể đối soát ca đã kết thúc (PENDING_SETTLEMENT).');
+      }
+
       if (shift.status === ShiftStatus.CLOSED || shift.reconciledAt !== null) {
         throw new BadRequestException('Ca làm việc này đã được đối soát trước đó');
       }
@@ -446,6 +450,16 @@ export class ReportsService {
     const codCollected = Number(shift.codCollected || 0);
     const codSubmitted = Number(shift.codSubmitted || 0);
 
+    // 5. Resolve tên thật của người duyệt đối soát (nếu đã đối soát)
+    let reconciledByName: string | null = null;
+    if (shift.reconciledBy) {
+      const reconcilerRow = await this.dataSource.query<{ full_name: string }[]>(
+        `SELECT full_name FROM users WHERE id = ? LIMIT 1`,
+        [shift.reconciledBy],
+      );
+      reconciledByName = reconcilerRow?.[0]?.full_name || shift.reconciledBy;
+    }
+
     return {
       shiftId: shift.id,
       driverId: shift.driverId,
@@ -461,6 +475,7 @@ export class ReportsService {
       codSubmitted,
       codDifference: codCollected - codSubmitted,
       reconciledBy: shift.reconciledBy,
+      reconciledByName,
       reconciledAt: shift.reconciledAt,
       route: route
         ? {
@@ -492,6 +507,10 @@ export class ReportsService {
 
       if (shifts.length === 0) {
         throw new NotFoundException('Không tìm thấy ca làm việc nào');
+      }
+
+      if (shifts.some((s) => s.status === ShiftStatus.OPEN)) {
+        throw new BadRequestException('Chỉ có thể đối soát ca đã kết thúc (PENDING_SETTLEMENT).');
       }
 
       // 2. Lọc bỏ các ca đã đối soát rồi
@@ -593,12 +612,14 @@ export class ReportsService {
     sheet1.getRow(4).font = { bold: true };
     sheet1.getRow(4).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9E1F2' } };
 
-    // Fetch data with driver full name via users table join
+    // Fetch data with driver full name & reconciler full name via users table joins
     let shiftQuery = this.shiftRepo
       .createQueryBuilder('shift')
       .leftJoinAndSelect('shift.driver', 'driver')
       .leftJoin('users', 'u', 'u.id = shift.driver_id')
       .addSelect('u.full_name', 'driverFullName')
+      .leftJoin('users', 'ru', 'ru.id = shift.reconciled_by')
+      .addSelect('ru.full_name', 'reconciledByName')
       .orderBy('shift.start_time', 'DESC');
 
     if (startDate) {
@@ -620,6 +641,8 @@ export class ReportsService {
     const { entities: shifts, raw: rawShifts } = await shiftQuery.getRawAndEntities<{
       driverFullName?: string;
       u_full_name?: string;
+      reconciledByName?: string;
+      ru_full_name?: string;
     }>();
 
     shifts.forEach((s, index) => {
@@ -631,6 +654,8 @@ export class ReportsService {
         raw?.driverFullName ||
         raw?.u_full_name ||
         (s.driverId ? `Tài xế #${s.driverId.slice(0, 8)}` : 'Chưa phân công');
+      const reconciledByDisplay =
+        raw?.reconciledByName || raw?.ru_full_name || s.reconciledBy || '';
 
       const row = sheet1.addRow([
         index + 1,
@@ -643,7 +668,7 @@ export class ReportsService {
         codSubmitted,
         diff,
         s.reconciledAt ? 'ĐÃ ĐỐI SOÁT' : 'CHỜ ĐỐI SOÁT',
-        s.reconciledBy || '',
+        reconciledByDisplay,
         s.reconciledAt ? new Date(s.reconciledAt).toLocaleString('vi-VN') : '',
       ]);
 

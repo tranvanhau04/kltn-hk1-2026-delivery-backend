@@ -15,6 +15,7 @@ import { Stop } from '../entities/stop.entity';
 import { Order, OrderStatus } from '../entities/order.entity';
 import { Route } from '../entities/route.entity';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
+import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { UserRole } from '../entities/user.entity';
@@ -87,6 +88,10 @@ export class StopsService {
 
     if (user.role === UserRole.DRIVER && route.driverId !== user.sub) {
       throw new ForbiddenException(`Bạn không được phân công lộ trình này`);
+    }
+
+    if (stop.order?.status === OrderStatus.CANCELLED) {
+      throw new ConflictException('Đơn hàng đã bị hủy, không thể thực hiện giao nhận.');
     }
 
     // Terminal state COMPLETED cannot be marked ARRIVED
@@ -204,6 +209,10 @@ export class StopsService {
       throw new BadRequestException('Điểm dừng không gắn với đơn hàng nào hợp lệ');
     }
 
+    if (order.status === OrderStatus.CANCELLED) {
+      throw new ConflictException('Đơn hàng đã bị hủy, không thể thực hiện giao nhận.');
+    }
+
     const expectedCod = Number(order.codAmount) || 0;
     let finalCod = expectedCod;
 
@@ -309,6 +318,12 @@ export class StopsService {
       if (pendingStopsCount === 0) {
         route.status = 'COMPLETED';
         await queryRunner.manager.save(route);
+        // Reset driver back to ONLINE_READY since activeShift is still OPEN
+        await queryRunner.manager.update(
+          Driver,
+          { userId: route.driverId },
+          { currentShiftStatus: DriverShiftStatus.ONLINE_READY },
+        );
       } else if (route.status === 'PLANNED') {
         route.status = 'IN_PROGRESS';
         await queryRunner.manager.save(route);
@@ -413,6 +428,11 @@ export class StopsService {
       throw new BadRequestException('Điểm dừng không gắn với đơn hàng nào hợp lệ');
     }
 
+    if (order.status === OrderStatus.CANCELLED) {
+      await this.safeDeleteFile(file?.path);
+      throw new ConflictException('Đơn hàng đã bị hủy, không thể thực hiện giao nhận.');
+    }
+
     // Upload ảnh minh chứng thất bại lên S3 (nếu có)
     let photoKey: string | null = null;
     if (file) {
@@ -490,6 +510,18 @@ export class StopsService {
       if (pendingStopsCount === 0) {
         route.status = 'COMPLETED';
         await queryRunner.manager.save(route);
+
+        // Reset driver back to ONLINE_READY if their shift is still OPEN
+        const openShift = await queryRunner.manager.findOne(Shift, {
+          where: { driverId: route.driverId, status: ShiftStatus.OPEN },
+        });
+        if (openShift) {
+          await queryRunner.manager.update(
+            Driver,
+            { userId: route.driverId },
+            { currentShiftStatus: DriverShiftStatus.ONLINE_READY },
+          );
+        }
       }
 
       await queryRunner.commitTransaction();
