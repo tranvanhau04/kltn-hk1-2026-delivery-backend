@@ -8,11 +8,13 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository, DataSource } from 'typeorm';
+import { v4 as uuidv4 } from 'uuid';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { Route } from '../entities/route.entity';
 import { Stop } from '../entities/stop.entity';
-import { OrderStatus } from '../entities/order.entity';
+import { Order, OrderStatus } from '../entities/order.entity';
+import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Depot } from '../entities/depot.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
 import { User } from '../entities/user.entity';
@@ -181,7 +183,7 @@ export class ShiftsService {
         );
       }
 
-      // 4. Kiểm tra stops còn pending (cảnh báo nhưng vẫn cho đóng ca)
+      // 4. Kiểm tra stops còn pending & hoàn đơn chưa giao về kho điều phối
       let pendingStopsCount = 0;
       const activeRoute = await this.routeRepo
         .createQueryBuilder('route')
@@ -193,9 +195,45 @@ export class ShiftsService {
         .getOne();
 
       if (activeRoute) {
-        pendingStopsCount = await this.stopRepo.count({
-          where: { routeId: activeRoute.id, status: In(['PENDING', 'ARRIVED']) },
-        });
+        const pendingStops =
+          (await this.stopRepo.find({
+            where: { routeId: activeRoute.id, status: In(['PENDING', 'ARRIVED']) },
+          })) ?? [];
+
+        pendingStopsCount =
+          pendingStops.length > 0
+            ? pendingStops.length
+            : await this.stopRepo.count({
+                where: { routeId: activeRoute.id, status: In(['PENDING', 'ARRIVED']) },
+              });
+
+        if (pendingStops.length > 0) {
+          const now = new Date();
+          const pendingStopIds = pendingStops.map((s) => s.id);
+          const unfinishedOrderIds = pendingStops
+            .map((s) => s.orderId)
+            .filter((id): id is string => Boolean(id));
+
+          await manager.update(Stop, { id: In(pendingStopIds) }, { status: 'SKIPPED' });
+          await manager.update(Route, { id: activeRoute.id }, { status: 'COMPLETED' });
+
+          if (unfinishedOrderIds.length > 0) {
+            await manager.update(
+              Order,
+              { id: In(unfinishedOrderIds) },
+              { status: OrderStatus.NEW, driverId: null, updatedAt: now },
+            );
+
+            const historyEntries = unfinishedOrderIds.map((orderId) => ({
+              id: uuidv4(),
+              orderId,
+              status: OrderStatus.NEW,
+              note: 'Tài xế đóng ca khi còn điểm chưa giao — hoàn đơn về kho điều phối',
+              createdAt: now,
+            }));
+            await manager.save(OrderStatusHistory, historyEntries);
+          }
+        }
       }
 
       // 5. Cập nhật shift

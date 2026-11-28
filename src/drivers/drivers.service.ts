@@ -984,18 +984,7 @@ export class DriversService {
       }
     }
 
-    // Fallback thông minh: nếu hôm nay chưa có đơn hoàn thành trong ca,
-    // lấy 2 đơn hoàn thành gần nhất của tài xế vào day để luôn có số liệu thực tế trải nghiệm
-    if (todayItems.length === 0 && completedStops.length > 0) {
-      const fallbackRecent = completedStops.slice(0, Math.min(2, completedStops.length));
-      for (const s of fallbackRecent) {
-        if (s.order) {
-          todayItems.push(toBreakdownItem(s.order, s.arrivedAt));
-        }
-      }
-    }
-
-    // week luôn bao gồm toàn bộ đơn của day
+    // week luôn bao gồm toàn bộ đơn của day (tránh trùng lặp theo ID)
     const weekOrderIds = new Set(weekItems.map((i) => i.id));
     for (const dItem of todayItems) {
       if (!weekOrderIds.has(dItem.id)) {
@@ -1003,30 +992,13 @@ export class DriversService {
         weekOrderIds.add(dItem.id);
       }
     }
-    // Nếu trong 7 ngày ít hơn 4 đơn, bù thêm các đơn gần nhất vào week
-    if (weekItems.length < 4 && completedStops.length > weekItems.length) {
-      for (const s of completedStops) {
-        if (s.order && !weekOrderIds.has(s.order.id)) {
-          weekItems.push(toBreakdownItem(s.order, s.arrivedAt));
-          weekOrderIds.add(s.order.id);
-          if (weekItems.length >= 6) break;
-        }
-      }
-    }
 
-    // month luôn bao gồm toàn bộ đơn của week
+    // month luôn bao gồm toàn bộ đơn của week (tránh trùng lặp theo ID)
     const monthOrderIds = new Set(monthItems.map((i) => i.id));
     for (const wItem of weekItems) {
       if (!monthOrderIds.has(wItem.id)) {
         monthItems.unshift(wItem);
         monthOrderIds.add(wItem.id);
-      }
-    }
-    // Gộp tất cả completedStops vào month nếu chưa có
-    for (const s of completedStops) {
-      if (s.order && !monthOrderIds.has(s.order.id)) {
-        monthItems.push(toBreakdownItem(s.order, s.arrivedAt));
-        monthOrderIds.add(s.order.id);
       }
     }
 
