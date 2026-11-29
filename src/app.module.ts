@@ -1,5 +1,5 @@
 import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
+import { ConfigModule, ConfigService } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
@@ -38,14 +38,41 @@ import { AiAnalystModule } from './ai-analyst/ai-analyst.module';
     ]),
     CacheModule.registerAsync({
       isGlobal: true,
-      useFactory: async () => {
-        const store = await redisStore({
-          socket: {
-            host: process.env.REDIS_HOST || 'localhost',
-            port: parseInt(process.env.REDIS_PORT || '6379', 10),
-          },
-          ttl: 60 * 1000,
-        });
+      imports: [ConfigModule],
+      inject: [ConfigService],
+      useFactory: async (configService: ConfigService) => {
+        const redisUrl = configService.get<string>('REDIS_URL')?.trim();
+        const host = configService.get<string>('REDIS_HOST')?.trim() || 'localhost';
+        const port = parseInt(configService.get<string>('REDIS_PORT') || '6379', 10);
+        const password = configService.get<string>('REDIS_PASSWORD')?.trim() || undefined;
+        const username = configService.get<string>('REDIS_USERNAME')?.trim() || undefined;
+
+        let storeOptions: Parameters<typeof redisStore>[0];
+        if (redisUrl && !configService.get<string>('REDIS_HOST')?.trim()) {
+          const parsed = new URL(redisUrl);
+          if (!parsed.password && password) {
+            parsed.password = password;
+          }
+          if (!parsed.username && username) {
+            parsed.username = username;
+          }
+          storeOptions = {
+            url: parsed.toString(),
+            ttl: 60 * 1000,
+          };
+        } else {
+          storeOptions = {
+            socket: {
+              host,
+              port,
+            },
+            ...(username ? { username } : {}),
+            ...(password ? { password } : {}),
+            ttl: 60 * 1000,
+          };
+        }
+
+        const store = await redisStore(storeOptions);
         return {
           store: () => store,
         };

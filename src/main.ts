@@ -36,8 +36,24 @@ async function bootstrap() {
     prefix: '/uploads/',
   });
 
-  // Enable CORS for web dashboard and mobile app
-  app.enableCors({ origin: '*' });
+  // Enable CORS for web dashboard and mobile app (supports '*' or comma-separated domains via CORS_ORIGIN)
+  const rawCorsOrigin = process.env.CORS_ORIGIN?.trim();
+  let corsOrigin: string | string[] = '*';
+  if (rawCorsOrigin && rawCorsOrigin !== '*') {
+    const origins = rawCorsOrigin
+      .split(',')
+      .map((origin) => origin.trim())
+      .filter(Boolean);
+    if (origins.length === 1) {
+      corsOrigin = origins[0];
+    } else if (origins.length > 1) {
+      corsOrigin = origins;
+    }
+  }
+  app.enableCors({
+    origin: corsOrigin,
+    ...(corsOrigin !== '*' ? { credentials: true } : {}),
+  });
 
   // Global API prefix
   app.setGlobalPrefix('api');
@@ -52,7 +68,8 @@ async function bootstrap() {
     }),
   );
 
-  await app.listen(3001);
-  console.log('🚀 Backend running on http://localhost:3001/api');
+  const port = parseInt(process.env.PORT || '3001', 10);
+  await app.listen(port);
+  console.log(`🚀 Backend running on port ${port} (/api)`);
 }
 bootstrap().catch(console.error);
