@@ -1,0 +1,625 @@
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+  Optional,
+} from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository, DataSource, Brackets } from 'typeorm';
+import * as xlsx from 'xlsx';
+import * as crypto from 'crypto';
+import { Order, OrderStatus } from '../entities/order.entity';
+import { Depot } from '../entities/depot.entity';
+import { OrderStatusHistory } from '../entities/order-status-history.entity';
+import { Stop } from '../entities/stop.entity';
+import { Route } from '../entities/route.entity';
+import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
+import { GeocodingService } from '../geocoding/geocoding.service';
+import { TrackingGateway } from '../tracking/tracking.gateway';
+import { UpdateCoordinatesDto } from './dto/update-coordinates.dto';
+import { QueryOrderDto } from './dto/query-order.dto';
+import { CreateOrderDto } from './dto/create-order.dto';
+import { UpdateOrderDto } from './dto/update-order.dto';
+import { UserRole } from '../entities/user.entity';
+import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { S3Service } from '../s3/s3.service';
+
+/** Default Hub coordinates (IUH campus, Gò Vấp) used as geocoding fallback */
+const DEFAULT_DEPOT_LAT = 10.8468;
+const DEFAULT_DEPOT_LNG = 106.6752;
+
+interface RawOrderWithDriver {
+  driverName?: string | null;
+  driver_user_full_name?: string | null;
+  driverId?: string | null;
+  route_driver_id?: string | null;
+}
+
+export type OrderWithDriver = Order & {
+  driverName: string | null;
+  driverId: string | null;
+};
+
+@Injectable()
+export class OrdersService {
+  constructor(
+    @InjectRepository(Order)
+    private readonly orderRepo: Repository<Order>,
+    @InjectRepository(Depot)
+    private readonly depotRepo: Repository<Depot>,
+    @InjectRepository(OrderStatusHistory)
+    private readonly historyRepo: Repository<OrderStatusHistory>,
+    @InjectRepository(Stop)
+    private readonly stopRepo: Repository<Stop>,
+    @InjectRepository(ProofOfDelivery)
+    private readonly podRepo: Repository<ProofOfDelivery>,
+    private readonly geocodingService: GeocodingService,
+    private readonly dataSource: DataSource,
+    private readonly s3Service: S3Service,
+    @Optional()
+    private readonly trackingGateway?: TrackingGateway,
+  ) {}
+
+  /** Returns all orders based on query filters */
+  async findAll(query: QueryOrderDto): Promise<{ data: OrderWithDriver[]; total: number }> {
+    const { status, zoneId, hubId, regionId, search, page = 1, limit = 50 } = query;
+    const qb = this.orderRepo
+      .createQueryBuilder('order')
+      .leftJoinAndSelect('order.depot', 'depot')
+      .leftJoin('stops', 'stop', 'stop.order_id = order.id')
+      .leftJoin('routes', 'route', 'route.id = stop.route_id')
+      .leftJoin('users', 'driver_user', 'driver_user.id = route.driver_id')
+      .addSelect('driver_user.full_name', 'driverName')
+      .addSelect('route.driver_id', 'driverId');
+
+    if (status) {
+      if (Array.isArray(status)) {
+        qb.andWhere('order.status IN (:...status)', { status });
+      } else {
+        qb.andWhere('order.status = :status', { status });
+      }
+    }
+
+    if (hubId) {
+      qb.andWhere('order.depot_id = :hubId', { hubId });
+    }
+
+    if (regionId) {
+      qb.andWhere('depot.region_id = :regionId', { regionId });
+    }
+
+    if (zoneId) {
+      qb.andWhere('order.zone_id = :zoneId', { zoneId });
+    }
+
+    if (search) {
+      qb.andWhere(
+        new Brackets((sqb) => {
+          sqb
+            .where('order.code LIKE :search', { search: `%${search}%` })
+            .orWhere('order.receiver_name LIKE :search', { search: `%${search}%` })
+            .orWhere('order.receiver_phone LIKE :search', { search: `%${search}%` });
+        }),
+      );
+    }
+
+    qb.orderBy('order.createdAt', 'DESC');
+    qb.skip((page - 1) * limit);
+    qb.take(limit);
+
+    const [rawAndEntities, total] = await Promise.all([qb.getRawAndEntities(), qb.getCount()]);
+
+    const { entities, raw } = rawAndEntities;
+    const rawTyped = raw as RawOrderWithDriver[];
+    const data: OrderWithDriver[] = entities.map((entity, index) => {
+      const rawItem = rawTyped[index];
+      const driverName: string | null =
+        rawItem?.driverName ?? rawItem?.driver_user_full_name ?? null;
+      const driverId: string | null = rawItem?.driverId ?? rawItem?.route_driver_id ?? null;
+      return Object.assign(new Order(), entity, {
+        driverName,
+        driverId,
+      });
+    });
+    return { data, total };
+  }
+
+  /** Returns orders with status NEW filtered by hubId or regionId (or all if neither) */
+  async findPool(hubId?: string, regionId?: string): Promise<Order[]> {
+    const qb = this.orderRepo
+      .createQueryBuilder('order')
+      .leftJoinAndSelect('order.depot', 'depot')
+      .where('order.status = :status', { status: OrderStatus.NEW });
+
+    if (hubId) {
+      qb.andWhere('order.depot_id = :hubId', { hubId });
+    } else if (regionId) {
+      qb.andWhere('depot.region_id = :regionId', { regionId });
+    }
+
+    qb.orderBy('order.createdAt', 'DESC');
+    return qb.getMany();
+  }
+
+  /** Returns order counts grouped by status */
+  async getStatusCounts(hubId?: string, regionId?: string): Promise<Record<string, number>> {
+    const qb = this.orderRepo
+      .createQueryBuilder('order')
+      .leftJoin('order.depot', 'depot')
+      .select('order.status', 'status')
+      .addSelect('COUNT(order.id)', 'count');
+
+    if (hubId) {
+      qb.andWhere('order.depot_id = :hubId', { hubId });
+    } else if (regionId) {
+      qb.andWhere('depot.region_id = :regionId', { regionId });
+    }
+
+    qb.groupBy('order.status');
+    const raw = await qb.getRawMany<{ status: string; count: string | number }>();
+    const counts: Record<string, number> = {};
+    let total = 0;
+    for (const item of raw) {
+      const cnt = Number(item.count) || 0;
+      counts[item.status] = cnt;
+      total += cnt;
+    }
+    counts['ALL'] = total;
+    return counts;
+  }
+
+  /** Returns a single order by ID */
+  async findById(id: string): Promise<OrderWithDriver> {
+    const qb = this.orderRepo
+      .createQueryBuilder('order')
+      .leftJoinAndSelect('order.depot', 'depot')
+      .leftJoin('stops', 'stop', 'stop.order_id = order.id')
+      .leftJoin('routes', 'route', 'route.id = stop.route_id')
+      .leftJoin('users', 'driver_user', 'driver_user.id = route.driver_id')
+      .addSelect('driver_user.full_name', 'driverName')
+      .addSelect('route.driver_id', 'driverId')
+      .where('order.id = :id', { id });
+
+    const { entities, raw } = await qb.getRawAndEntities();
+    if (!entities.length) {
+      throw new NotFoundException(`Không tìm thấy đơn hàng với ID: ${id}`);
+    }
+    const order = entities[0];
+    const rawItem = (raw as RawOrderWithDriver[])[0];
+    const driverName: string | null = rawItem?.driverName ?? rawItem?.driver_user_full_name ?? null;
+    const driverId: string | null = rawItem?.driverId ?? rawItem?.route_driver_id ?? null;
+    return Object.assign(new Order(), order, {
+      driverName,
+      driverId,
+    });
+  }
+
+  /** Returns active orders assigned to a driver through today's routes and stops */
+  async findOrdersByDriver(driverId: string): Promise<Order[]> {
+    return this.orderRepo
+      .createQueryBuilder('order')
+      .innerJoin('stops', 'stop', 'stop.order_id = order.id')
+      .innerJoin('routes', 'route', 'route.id = stop.route_id')
+      .where('route.driver_id = :driverId', { driverId })
+      .andWhere('route.status IN (:...routeStatuses)', {
+        routeStatuses: ['ASSIGNED', 'PLANNED', 'IN_PROGRESS', 'CONFIRMED'],
+      })
+      .orderBy('stop.sequence_no', 'ASC')
+      .getMany();
+  }
+
+  /** Creates a single new order */
+  async create(dto: CreateOrderDto): Promise<Order> {
+    const order = new Order();
+    order.id = crypto.randomUUID();
+    order.code = this.generateOrderCode();
+    order.receiverName = dto.receiverName;
+    order.receiverPhone = dto.receiverPhone;
+    order.deliveryAddress = dto.deliveryAddress;
+    order.weightKg = dto.weightKg && Number(dto.weightKg) > 0 ? Number(dto.weightKg) : 1.0;
+    order.volumeM3 = dto.volumeM3 && Number(dto.volumeM3) > 0 ? Number(dto.volumeM3) : 0.01;
+    order.codAmount = dto.codAmount ?? 0;
+    order.senderName = dto.senderName ?? null;
+    order.senderPhone = dto.senderPhone ?? null;
+    order.deliveryFee = dto.deliveryFee ?? 25000;
+    order.notes = dto.notes ?? null;
+    order.zoneId = dto.zoneId ?? null;
+    order.depotId = dto.depotId ?? null;
+    order.status = OrderStatus.NEW;
+
+    let lat = dto.latitude;
+    let lng = dto.longitude;
+
+    if (!lat || !lng || lat === 0 || lng === 0) {
+      const depot = await this.depotRepo.findOne({
+        where: dto.depotId ? { id: dto.depotId } : {},
+      });
+      const fallbackLat = depot ? Number(depot.latitude) : DEFAULT_DEPOT_LAT;
+      const fallbackLng = depot ? Number(depot.longitude) : DEFAULT_DEPOT_LNG;
+      const geo = await this.geocodingService.geocodeAddress(
+        order.deliveryAddress,
+        fallbackLat,
+        fallbackLng,
+      );
+      lat = geo.latitude;
+      lng = geo.longitude;
+    }
+
+    order.latitude = lat;
+    order.longitude = lng;
+
+    const history = new OrderStatusHistory();
+    history.id = crypto.randomUUID();
+    history.orderId = order.id;
+    history.status = order.status;
+    history.note = 'Tạo đơn hàng thủ công';
+
+    await this.dataSource.transaction(async (manager) => {
+      await manager.save(Order, order);
+      await manager.save(OrderStatusHistory, history);
+    });
+
+    return order;
+  }
+
+  /**
+   * PATCH /orders/:id/coordinates
+   * Updates the delivery coordinates.
+   * Forbidden if the order is already DELIVERED.
+   */
+  async updateCoordinates(id: string, dto: UpdateCoordinatesDto): Promise<Order> {
+    const order = await this.findById(id);
+
+    if (order.status === OrderStatus.DELIVERED) {
+      throw new BadRequestException(
+        'Không thể thay đổi tọa độ của đơn hàng đã được giao thành công (DELIVERED).',
+      );
+    }
+
+    order.latitude = dto.latitude;
+    order.longitude = dto.longitude;
+    order.updatedAt = new Date();
+
+    return this.orderRepo.save(order);
+  }
+
+  /**
+   * Updates general order details (receiver, address, COD, weight, notes).
+   * Forbidden if the order is already DELIVERED or CANCELLED.
+   */
+  async update(id: string, dto: UpdateOrderDto): Promise<Order> {
+    const order = await this.findById(id);
+
+    if (order.status === OrderStatus.DELIVERED || (order.status as string) === 'CANCELLED') {
+      throw new BadRequestException(`Không thể chỉnh sửa đơn hàng ở trạng thái ${order.status}.`);
+    }
+
+    if (dto.receiverName !== undefined) order.receiverName = dto.receiverName;
+    if (dto.receiverPhone !== undefined) order.receiverPhone = dto.receiverPhone;
+    if (dto.deliveryAddress !== undefined) order.deliveryAddress = dto.deliveryAddress;
+    if (dto.latitude !== undefined) order.latitude = dto.latitude;
+    if (dto.longitude !== undefined) order.longitude = dto.longitude;
+    if (dto.weightKg !== undefined) order.weightKg = dto.weightKg;
+    if (dto.volumeM3 !== undefined) order.volumeM3 = dto.volumeM3;
+    if (dto.codAmount !== undefined) order.codAmount = dto.codAmount;
+    if (dto.deliveryFee !== undefined) order.deliveryFee = dto.deliveryFee;
+    if (dto.senderName !== undefined) order.senderName = dto.senderName;
+    if (dto.senderPhone !== undefined) order.senderPhone = dto.senderPhone;
+    if (dto.notes !== undefined) order.notes = dto.notes;
+    if (dto.zoneId !== undefined) order.zoneId = dto.zoneId;
+    if (dto.depotId !== undefined) order.depotId = dto.depotId;
+
+    order.updatedAt = new Date();
+    return this.orderRepo.save(order);
+  }
+
+  /**
+   * PATCH /orders/:id/status
+   * Updates an order's status and records status transition in history.
+   * If transitioning to ASSIGNED, emits real-time WebSocket notification to the driver.
+   */
+  async updateStatus(
+    id: string,
+    status: OrderStatus,
+    note?: string,
+    driverId?: string,
+  ): Promise<Order> {
+    const order = await this.findById(id);
+
+    if (order.status === status) {
+      return order;
+    }
+
+    // Guard invalid order state transitions
+    if (order.status === OrderStatus.DELIVERED || order.status === OrderStatus.CANCELLED) {
+      throw new BadRequestException(
+        `Không thể thay đổi trạng thái của đơn hàng đã ở trạng thái kết thúc (${order.status}).`,
+      );
+    }
+
+    if (order.status === OrderStatus.NEW && status === OrderStatus.DELIVERED) {
+      throw new BadRequestException(
+        'Không thể chuyển trực tiếp đơn hàng từ NEW sang DELIVERED khi chưa phân công và giao hàng.',
+      );
+    }
+
+    order.status = status;
+    order.updatedAt = new Date();
+
+    const history = new OrderStatusHistory();
+    history.id = crypto.randomUUID();
+    history.orderId = order.id;
+    history.status = status;
+    history.note = note || `Cập nhật trạng thái sang ${status}`;
+
+    await this.dataSource.transaction(async (manager) => {
+      await manager.save(Order, order);
+      await manager.save(OrderStatusHistory, history);
+    });
+
+    if (status === OrderStatus.ASSIGNED && this.trackingGateway) {
+      let targetDriverId = driverId;
+      if (!targetDriverId) {
+        try {
+          const stop = await this.stopRepo.findOne({ where: { orderId: order.id } });
+          if (stop?.routeId) {
+            const route = await this.dataSource.getRepository(Route).findOne({
+              where: { id: stop.routeId },
+            });
+            if (route?.driverId) {
+              targetDriverId = route.driverId;
+            }
+          }
+        } catch {
+          // ignore query error in test/mock environment
+        }
+      }
+
+      if (targetDriverId) {
+        this.trackingGateway.notifyDriverNewAssignment(targetDriverId, {
+          message: 'Bạn có đơn hàng mới!',
+          orderId: order.id,
+          orderCode: order.code,
+          status: OrderStatus.ASSIGNED,
+          assignedAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    return order;
+  }
+
+  /**
+   * Assigns an order directly to a driver, updates status to ASSIGNED,
+   * and notifies the driver in real-time via WebSocket.
+   */
+  async assignDriver(orderId: string, driverId: string, note?: string): Promise<Order> {
+    const order = await this.findById(orderId);
+    order.status = OrderStatus.ASSIGNED;
+    order.updatedAt = new Date();
+
+    const history = new OrderStatusHistory();
+    history.id = crypto.randomUUID();
+    history.orderId = order.id;
+    history.status = OrderStatus.ASSIGNED;
+    history.note = note || `Đơn hàng được phân công cho tài xế ${driverId}`;
+
+    await this.dataSource.transaction(async (manager) => {
+      await manager.save(Order, order);
+      await manager.save(OrderStatusHistory, history);
+    });
+
+    if (this.trackingGateway) {
+      this.trackingGateway.notifyDriverNewAssignment(driverId, {
+        message: 'Bạn có đơn hàng mới!',
+        orderId: order.id,
+        orderCode: order.code,
+        status: OrderStatus.ASSIGNED,
+        assignedAt: new Date().toISOString(),
+      });
+    }
+
+    return order;
+  }
+
+  /**
+   * Geocode an order's address if lat/lng is missing or zero.
+   * Uses the first depot's coordinates as fallback.
+   */
+  async geocodeOrderIfNeeded(order: Order): Promise<Order> {
+    const needsGeocoding =
+      !order.latitude ||
+      !order.longitude ||
+      Number(order.latitude) === 0 ||
+      Number(order.longitude) === 0;
+
+    if (!needsGeocoding) return order;
+
+    // Fetch depot fallback
+    const depot = await this.depotRepo.findOne({
+      where: order.depotId ? { id: order.depotId } : {},
+    });
+    const fallbackLat = depot ? Number(depot.latitude) : DEFAULT_DEPOT_LAT;
+    const fallbackLng = depot ? Number(depot.longitude) : DEFAULT_DEPOT_LNG;
+
+    const result = await this.geocodingService.geocodeAddress(
+      order.deliveryAddress,
+      fallbackLat,
+      fallbackLng,
+    );
+
+    order.latitude = result.latitude;
+    order.longitude = result.longitude;
+    order.updatedAt = new Date();
+
+    return this.orderRepo.save(order);
+  }
+
+  /**
+   * Helper to generate unique order code: ORD-YYYYMMDD-XXXX
+   */
+  private generateOrderCode(): string {
+    const dateStr = new Date().toISOString().split('T')[0].replace(/-/g, '');
+    const randomSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+    return `ORD-${dateStr}-${randomSuffix}`;
+  }
+
+  /**
+   * Bulk import orders via Excel
+   */
+  async importExcel(file: Express.Multer.File) {
+    if (!file) {
+      throw new BadRequestException('Vui lòng chọn file Excel.');
+    }
+
+    const workbook = xlsx.read(file.buffer, { type: 'buffer' });
+    const sheetName = workbook.SheetNames[0];
+    const worksheet = workbook.Sheets[sheetName];
+    interface ImportRow {
+      receiver_name?: string;
+      receiver_phone?: string | number;
+      delivery_address?: string;
+      weight_kg?: string | number;
+      volume_m3?: string | number;
+      cod_amount?: string | number;
+      zone_id?: string;
+      latitude?: string | number;
+      longitude?: string | number;
+    }
+    const rows = xlsx.utils.sheet_to_json<ImportRow>(worksheet);
+
+    const depot = await this.depotRepo.findOne({ where: {} });
+    const fallbackLat = depot ? Number(depot.latitude) : DEFAULT_DEPOT_LAT;
+    const fallbackLng = depot ? Number(depot.longitude) : DEFAULT_DEPOT_LNG;
+
+    const validRows: { order: Order; history: OrderStatusHistory }[] = [];
+    let failedCount = 0;
+    const errors: string[] = [];
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const rowIndex = i + 2; // Assuming header is row 1
+
+      try {
+        if (
+          !row.receiver_name ||
+          !row.receiver_phone ||
+          !row.delivery_address ||
+          !row.weight_kg ||
+          !row.volume_m3
+        ) {
+          throw new Error(
+            `Dòng ${rowIndex}: Thiếu thông tin bắt buộc (tên, sđt, địa chỉ, khối lượng, thể tích)`,
+          );
+        }
+
+        const phoneStr = String(row.receiver_phone);
+        if (!/^[0-9]{10,11}$/.test(phoneStr)) {
+          throw new Error(`Dòng ${rowIndex}: Số điện thoại không hợp lệ (${phoneStr})`);
+        }
+
+        const order = new Order();
+        order.id = crypto.randomUUID();
+        order.code = this.generateOrderCode();
+        order.receiverName = String(row.receiver_name);
+        order.receiverPhone = phoneStr;
+        order.deliveryAddress = String(row.delivery_address);
+        order.weightKg = Number(row.weight_kg);
+        order.volumeM3 = Number(row.volume_m3);
+        order.codAmount = row.cod_amount ? Number(row.cod_amount) : 0;
+        order.zoneId = row.zone_id ? String(row.zone_id) : null;
+        order.status = OrderStatus.NEW;
+
+        let lat = Number(row.latitude);
+        let lng = Number(row.longitude);
+
+        if (!lat || !lng || lat === 0 || lng === 0) {
+          const geo = await this.geocodingService.geocodeAddress(
+            order.deliveryAddress,
+            fallbackLat,
+            fallbackLng,
+          );
+          lat = geo.latitude;
+          lng = geo.longitude;
+        }
+
+        order.latitude = lat;
+        order.longitude = lng;
+
+        const history = new OrderStatusHistory();
+        history.id = crypto.randomUUID();
+        history.orderId = order.id;
+        history.status = OrderStatus.NEW;
+        history.note = 'Import từ file Excel';
+
+        validRows.push({ order, history });
+      } catch (err: unknown) {
+        failedCount++;
+        errors.push((err as Error).message);
+      }
+    }
+
+    if (validRows.length > 0) {
+      await this.dataSource.transaction(async (manager) => {
+        const orders = validRows.map((r) => r.order);
+        const histories = validRows.map((r) => r.history);
+        await manager.insert(Order, orders);
+        await manager.insert(OrderStatusHistory, histories);
+      });
+    }
+
+    return {
+      totalRows: rows.length,
+      importedCount: validRows.length,
+      failedCount,
+      errors,
+    };
+  }
+
+  /**
+   * 2.2: Fetch proof of delivery (POD) for an order với kiểm tra phân quyền (RBAC)
+   * - Admin / Dispatcher: Toàn quyền xem
+   * - Driver: Chỉ xem được đơn thuộc lộ trình được phân công cho mình
+   * - Trả về Presigned URL có thời hạn
+   */
+  async getOrderPod(orderId: string, user: JwtPayload) {
+    const stop = await this.stopRepo.findOne({
+      where: { orderId },
+    });
+
+    if (!stop) {
+      return { hasPod: false };
+    }
+
+    // Role check: Driver chỉ được xem ảnh thuộc lộ trình của chính mình
+    if (user.role === UserRole.DRIVER) {
+      const route = await this.dataSource
+        .getRepository(Route)
+        .findOne({ where: { id: stop.routeId } });
+      if (!route || route.driverId !== user.sub) {
+        throw new ForbiddenException('Bạn không có quyền xem minh chứng giao hàng của đơn này.');
+      }
+    }
+
+    const pod = await this.podRepo.findOne({
+      where: { stopId: stop.id },
+      order: { confirmedAt: 'DESC' },
+    });
+
+    if (!pod) {
+      return { hasPod: false };
+    }
+
+    // Sinh Presigned URL từ S3 Object Key
+    const presignedUrl = await this.s3Service.getPresignedUrl(pod.photoUrl);
+
+    return {
+      hasPod: true,
+      photoUrl: presignedUrl,
+      codCollected: pod.codCollected ? Number(pod.codCollected) : 0,
+      failureReason: pod.failureReason,
+      confirmedAt: pod.confirmedAt,
+    };
+  }
+}
