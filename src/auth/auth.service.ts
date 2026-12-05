@@ -1,13 +1,20 @@
-import { Injectable, UnauthorizedException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  UnauthorizedException,
+  BadRequestException,
+  ConflictException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
-import { User, UserStatus } from '../entities/user.entity';
+import { User, UserRole, UserStatus } from '../entities/user.entity';
 import { PasswordReset } from '../entities/password-reset.entity';
 import { LoginDto } from './dto/login.dto';
+import { RegisterCustomerDto } from './dto/register-customer.dto';
+import { UpdateProfileDto } from './dto/update-profile.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { JwtPayload } from './interfaces/jwt-payload.interface';
@@ -26,18 +33,126 @@ export class AuthService {
     private readonly dataSource: DataSource,
   ) {}
 
+  private normalizePhone(raw: string): string {
+    const cleaned = raw.replace(/[\s.-]/g, '').trim();
+    if (cleaned.startsWith('+84')) {
+      return `0${cleaned.slice(3)}`;
+    }
+    return cleaned;
+  }
+
+  private toSafeUser(user: User) {
+    return {
+      id: user.id,
+      fullName: user.fullName,
+      email: user.email ?? null,
+      phone: user.phone,
+      role: user.role,
+      status: user.status,
+      createdAt: user.createdAt,
+      updatedAt: user.updatedAt,
+    };
+  }
+
+  private async issueTokenPair(user: User) {
+    const accessPayload: JwtPayload = {
+      sub: user.id,
+      email: user.email ?? null,
+      phone: user.phone,
+      role: user.role,
+      type: 'access',
+    };
+
+    const refreshPayload: JwtPayload = {
+      sub: user.id,
+      email: user.email ?? null,
+      phone: user.phone,
+      role: user.role,
+      type: 'refresh',
+    };
+
+    const refreshSecret = this.configService.get<string>('JWT_REFRESH_SECRET');
+    const refreshExpiresIn = this.configService.get<string>('JWT_REFRESH_EXPIRES_IN') || '7d';
+
+    const [accessToken, refreshToken] = await Promise.all([
+      this.jwtService.signAsync(accessPayload),
+      this.jwtService.signAsync(refreshPayload, {
+        secret: refreshSecret,
+        expiresIn: refreshExpiresIn as `${number}d` | `${number}h` | `${number}s`,
+      }),
+    ]);
+
+    return {
+      accessToken,
+      refreshToken,
+      tokenType: 'Bearer',
+      expiresIn: this.configService.get<string>('JWT_EXPIRES_IN') || '1d',
+      user: this.toSafeUser(user),
+    };
+  }
+
   /**
-   * Validate user credentials against database.
+   * Register a new CUSTOMER account (phone required, email optional).
+   */
+  async registerCustomer(dto: RegisterCustomerDto) {
+    const normalizedPhone = this.normalizePhone(dto.phone);
+    const normalizedEmail = dto.email ? dto.email.trim().toLowerCase() : null;
+
+    const existingPhone = await this.userRepository.findOne({
+      where: { phone: normalizedPhone },
+    });
+    if (existingPhone) {
+      throw new ConflictException('Số điện thoại đã được sử dụng');
+    }
+
+    if (normalizedEmail) {
+      const existingEmail = await this.userRepository.findOne({
+        where: { email: normalizedEmail },
+      });
+      if (existingEmail) {
+        throw new ConflictException('Email đã được sử dụng');
+      }
+    }
+
+    const passwordHash = await bcrypt.hash(dto.password, 10);
+    const customer = this.userRepository.create({
+      id: crypto.randomUUID(),
+      fullName: dto.fullName.trim(),
+      phone: normalizedPhone,
+      email: normalizedEmail,
+      passwordHash,
+      role: UserRole.CUSTOMER,
+      status: UserStatus.ACTIVE,
+    });
+
+    try {
+      const savedUser = await this.userRepository.save(customer);
+      return this.issueTokenPair(savedUser);
+    } catch (error: unknown) {
+      const errCode = (error as { code?: string })?.code;
+      if (errCode === 'ER_DUP_ENTRY') {
+        throw new ConflictException('Số điện thoại hoặc email đã được sử dụng');
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Validate user credentials against database by email or phone number.
    * Loads passwordHash explicitly via QueryBuilder since select: false on the entity.
    */
-  async validateUser(email: string, pass: string): Promise<User> {
-    const normalizedEmail = email.trim().toLowerCase();
+  async validateUser(identifier: string, pass: string): Promise<User> {
+    const trimmed = identifier.trim();
+    const isEmail = trimmed.includes('@');
 
-    const user = await this.userRepository
-      .createQueryBuilder('user')
-      .addSelect('user.passwordHash')
-      .where('user.email = :email', { email: normalizedEmail })
-      .getOne();
+    const qb = this.userRepository.createQueryBuilder('user').addSelect('user.passwordHash');
+    if (isEmail) {
+      qb.where('user.email = :email', { email: trimmed.toLowerCase() });
+    } else {
+      qb.where('user.phone = :phone', { phone: this.normalizePhone(trimmed) });
+    }
+
+    const user = await qb.getOne();
 
     if (!user) {
       throw new UnauthorizedException('Invalid credentials');
@@ -56,46 +171,96 @@ export class AuthService {
   }
 
   /**
-   * Login user and issue Access Token + Refresh Token.
+   * Login user (email or phone) and issue Access Token + Refresh Token.
    */
   async login(loginDto: LoginDto) {
-    const user = await this.validateUser(loginDto.email, loginDto.password);
+    const identifier =
+      loginDto.identifier?.trim() || loginDto.email?.trim() || loginDto.phone?.trim() || '';
+    if (!identifier) {
+      throw new BadRequestException('Email or phone number is required');
+    }
 
-    const accessPayload: JwtPayload = {
-      sub: user.id,
-      email: user.email,
-      role: user.role,
-      type: 'access',
-    };
+    const user = await this.validateUser(identifier, loginDto.password);
+    return this.issueTokenPair(user);
+  }
 
-    const refreshPayload: JwtPayload = {
-      sub: user.id,
-      email: user.email,
-      role: user.role,
-      type: 'refresh',
-    };
-
-    const refreshSecret = this.configService.get<string>('JWT_REFRESH_SECRET');
-    const refreshExpiresIn = this.configService.get<string>('JWT_REFRESH_EXPIRES_IN') || '7d';
-
-    const [accessToken, refreshToken] = await Promise.all([
-      this.jwtService.signAsync(accessPayload),
-      this.jwtService.signAsync(refreshPayload, {
-        secret: refreshSecret,
-        expiresIn: refreshExpiresIn as `${number}d` | `${number}h` | `${number}s`,
-      }),
-    ]);
-
-    const safeUser = { ...user };
-    delete (safeUser as Partial<User>).passwordHash;
+  /**
+   * Get sanitized profile for the authenticated user (all roles including CUSTOMER).
+   */
+  async getProfile(userId: string) {
+    const user = await this.userRepository.findOne({ where: { id: userId } });
+    if (!user || user.status !== UserStatus.ACTIVE) {
+      throw new UnauthorizedException('User account is not active');
+    }
 
     return {
-      accessToken,
-      refreshToken,
-      tokenType: 'Bearer',
-      expiresIn: this.configService.get<string>('JWT_EXPIRES_IN') || '1d',
-      user: safeUser,
+      sub: user.id,
+      ...this.toSafeUser(user),
     };
+  }
+
+  /**
+   * Update profile for the authenticated user (only own fullName, phone, email).
+   * Cannot alter role, id, status, or passwordHash.
+   */
+  async updateProfile(userId: string, dto: UpdateProfileDto) {
+    const user = await this.userRepository.findOne({ where: { id: userId } });
+    if (!user || user.status !== UserStatus.ACTIVE) {
+      throw new UnauthorizedException('User account is not active');
+    }
+
+    if (dto.fullName !== undefined) {
+      user.fullName = dto.fullName.trim();
+    }
+
+    if (dto.phone !== undefined) {
+      const normalizedPhone = this.normalizePhone(dto.phone);
+      if (normalizedPhone !== user.phone) {
+        const existingPhone = await this.userRepository.findOne({
+          where: { phone: normalizedPhone },
+        });
+        if (existingPhone && existingPhone.id !== user.id) {
+          throw new ConflictException('Số điện thoại đã được sử dụng');
+        }
+        user.phone = normalizedPhone;
+      }
+    }
+
+    if (dto.email !== undefined) {
+      if (dto.email === null) {
+        if (user.role !== UserRole.CUSTOMER) {
+          throw new BadRequestException('Tài khoản nội bộ bắt buộc phải có email');
+        }
+        user.email = null;
+      } else {
+        const normalizedEmail = dto.email.trim().toLowerCase();
+        if (normalizedEmail !== user.email) {
+          const existingEmail = await this.userRepository.findOne({
+            where: { email: normalizedEmail },
+          });
+          if (existingEmail && existingEmail.id !== user.id) {
+            throw new ConflictException('Email đã được sử dụng');
+          }
+          user.email = normalizedEmail;
+        }
+      }
+    }
+
+    user.updatedAt = new Date();
+
+    try {
+      const saved = await this.userRepository.save(user);
+      return {
+        sub: saved.id,
+        ...this.toSafeUser(saved),
+      };
+    } catch (error: unknown) {
+      const errCode = (error as { code?: string })?.code;
+      if (errCode === 'ER_DUP_ENTRY') {
+        throw new ConflictException('Số điện thoại hoặc email đã được sử dụng');
+      }
+      throw error;
+    }
   }
 
   /**
