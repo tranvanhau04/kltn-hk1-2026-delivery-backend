@@ -354,6 +354,8 @@ export class TrackingController {
                   s.order.driverCollectAmount !== undefined && s.order.driverCollectAmount !== null
                     ? Number(s.order.driverCollectAmount)
                     : Number(s.order.codAmount ?? 0),
+                codSettlementStatus: s.order.codSettlementStatus ?? 'NONE',
+                shortfallAmount: Number(s.order.shortfallAmount ?? 0),
                 status: s.order.status,
                 rescheduledDate,
                 failureReason,

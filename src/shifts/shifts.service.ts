@@ -411,6 +411,16 @@ export class ShiftsService {
                   weightKg: Number(s.order.weightKg),
                   volumeM3: Number(s.order.volumeM3),
                   codAmount: Number(s.order.codAmount),
+                  deliveryFee: Number(s.order.deliveryFee ?? 0),
+                  insuranceFee: Number(s.order.insuranceFee ?? 0),
+                  feePayer: s.order.feePayer ?? 'SENDER',
+                  driverCollectAmount:
+                    s.order.driverCollectAmount !== undefined &&
+                    s.order.driverCollectAmount !== null
+                      ? Number(s.order.driverCollectAmount)
+                      : Number(s.order.codAmount ?? 0),
+                  codSettlementStatus: s.order.codSettlementStatus ?? CodSettlementStatus.NONE,
+                  shortfallAmount: Number(s.order.shortfallAmount ?? 0),
                   status: s.order.status,
                   rescheduledDate,
                   failureReason,

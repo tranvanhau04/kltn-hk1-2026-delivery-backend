@@ -701,6 +701,8 @@ export class StopsService {
                 stop.order.driverCollectAmount !== null
                   ? Number(stop.order.driverCollectAmount)
                   : Number(stop.order.codAmount ?? 0),
+              codSettlementStatus: stop.order.codSettlementStatus ?? CodSettlementStatus.NONE,
+              shortfallAmount: Number(stop.order.shortfallAmount ?? 0),
               status: stop.order.status,
               rescheduledDate,
               failureReason,

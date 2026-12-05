@@ -480,6 +480,56 @@ describe('ShiftsService', () => {
       expect(stop?.order?.code).toBe('ORD-001');
       expect(stop?.order?.receiverName).toBe('Receiver 1');
     });
+
+    it('should serialize Phase 5.6 COD fields (deliveryFee, insuranceFee, feePayer, driverCollectAmount, codSettlementStatus, shortfallAmount)', async () => {
+      mockDriverRepo.findOne.mockResolvedValue(makeMockDriver());
+      mockRouteRepo.createQueryBuilder.mockReturnValue(buildRoutesQb(makeMockRoute()));
+
+      const senderStop = makeMockStop(1, OrderStatus.ASSIGNED);
+      senderStop.order = {
+        ...senderStop.order!,
+        codAmount: 250000,
+        deliveryFee: 25000,
+        insuranceFee: 5000,
+        feePayer: FeePayer.SENDER,
+        driverCollectAmount: 250000,
+        codSettlementStatus: CodSettlementStatus.PENDING_COLLECTION,
+        shortfallAmount: 0,
+      };
+
+      const receiverShortfallStop = makeMockStop(2, OrderStatus.DELIVERED);
+      receiverShortfallStop.order = {
+        ...receiverShortfallStop.order!,
+        codAmount: 300000,
+        deliveryFee: 25000,
+        insuranceFee: 5000,
+        feePayer: FeePayer.RECEIVER,
+        driverCollectAmount: 330000,
+        codSettlementStatus: CodSettlementStatus.SHORTFALL_PENDING_REVIEW,
+        shortfallAmount: 30000,
+      };
+
+      mockStopRepo.find.mockResolvedValue([senderStop, receiverShortfallStop]);
+      mockDepotRepo.findOne.mockResolvedValue(makeMockDepot());
+
+      const result = await service.getActiveRoute(makeDriverJwt());
+
+      const firstOrder = result.route?.stops[0]?.order;
+      expect(firstOrder?.feePayer).toBe(FeePayer.SENDER);
+      expect(firstOrder?.deliveryFee).toBe(25000);
+      expect(firstOrder?.insuranceFee).toBe(5000);
+      expect(firstOrder?.driverCollectAmount).toBe(250000);
+      expect(firstOrder?.codSettlementStatus).toBe(CodSettlementStatus.PENDING_COLLECTION);
+      expect(firstOrder?.shortfallAmount).toBe(0);
+
+      const secondOrder = result.route?.stops[1]?.order;
+      expect(secondOrder?.feePayer).toBe(FeePayer.RECEIVER);
+      expect(secondOrder?.deliveryFee).toBe(25000);
+      expect(secondOrder?.insuranceFee).toBe(5000);
+      expect(secondOrder?.driverCollectAmount).toBe(330000);
+      expect(secondOrder?.codSettlementStatus).toBe(CodSettlementStatus.SHORTFALL_PENDING_REVIEW);
+      expect(secondOrder?.shortfallAmount).toBe(30000);
+    });
   });
 
   // ─── getShiftSummary() ────────────────────────────────────────────────────────
