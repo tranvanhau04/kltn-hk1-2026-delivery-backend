@@ -2,8 +2,10 @@ import {
   CodSettlementStatus,
   FeePayer,
   Order,
+  OrderStatus,
   ShortfallResolution,
 } from '../../entities/order.entity';
+import { CodPayoutStatus } from '../../entities/cod-payout.entity';
 
 export type OrderCodLike = Pick<
   Order,
@@ -247,5 +249,181 @@ export function computeShortfallResolutionAllocation(params: {
     expectedShippingFeeDeducted,
     expectedNetItemAmount,
     accountingBalanced,
+  };
+}
+
+export type PayoutOrderLike = Pick<
+  Order,
+  | 'id'
+  | 'status'
+  | 'codAmount'
+  | 'deliveryFee'
+  | 'insuranceFee'
+  | 'feePayer'
+  | 'codSettlementStatus'
+  | 'settledShopCodAmount'
+  | 'platformFeeCollected'
+  | 'pricingSnapshot'
+>;
+
+export interface PayoutItemCalculation {
+  orderStatusSnapshot: OrderStatus;
+  codAmountSnapshot: number;
+  settledShopCodAmount: number;
+  shippingFeeDeducted: number;
+  returnFeeDeducted: number;
+  netItemAmount: number;
+}
+
+export interface PayoutPeriodCalculation {
+  totalOrders: number;
+  totalCodCollected: number;
+  totalShippingFee: number;
+  totalReturnFee: number;
+  grossPeriodNet: number;
+  previousDebtBroughtForward: number;
+  rawBalance: number;
+  debtDeductedAmount: number;
+  newDebtCarriedForward: number;
+  netPayoutAmount: number;
+  expectedTerminalStatus:
+    | CodPayoutStatus.PAID
+    | CodPayoutStatus.SETTLED_DEBT_OFFSET
+    | CodPayoutStatus.DEBT_CARRIED_FORWARD;
+}
+
+/**
+ * Computes per-order payout item amounts strictly per MASTER_PLAN_REVIEW.md Sections 1, 2.3 & Q3:
+ * - DELIVERED + RECONCILED_AT_HUB:
+ *     SENDER:   shippingFeeDeducted = deliveryFee + insuranceFee
+ *     RECEIVER: shippingFeeDeducted = max(0, (deliveryFee + insuranceFee) - platformFeeCollected)
+ *     returnFeeDeducted = 0
+ *     netItemAmount = settledShopCodAmount - shippingFeeDeducted
+ * - RETURNED + RETURN_FEE_PENDING:
+ *     settledShopCodAmount = 0, shippingFeeDeducted = 0
+ *     returnFeeDeducted = estimatedReturnFee (snapshot) or deliveryFee * returnFeeRate (default 0.5)
+ *     netItemAmount = -returnFeeDeducted
+ */
+export function computePayoutItemAmounts(order: PayoutOrderLike): PayoutItemCalculation {
+  const codSnapshot = roundMoney(Number(order.codAmount) || 0);
+  const deliveryFee = roundMoney(Number(order.deliveryFee) || 0);
+  const insuranceFee = roundMoney(Number(order.insuranceFee) || 0);
+  const totalFee = roundMoney(deliveryFee + insuranceFee);
+
+  if (order.status === OrderStatus.RETURNED) {
+    const snapshotReturnFee = order.pricingSnapshot?.estimatedReturnFee;
+    const rate =
+      order.pricingSnapshot?.returnFeeRate !== undefined &&
+      order.pricingSnapshot?.returnFeeRate !== null
+        ? Number(order.pricingSnapshot.returnFeeRate)
+        : 0.5;
+    const returnFeeDeducted =
+      snapshotReturnFee !== undefined && snapshotReturnFee !== null
+        ? roundMoney(Math.max(0, Number(snapshotReturnFee)))
+        : roundMoney(Math.max(0, deliveryFee * rate));
+
+    return {
+      orderStatusSnapshot: OrderStatus.RETURNED,
+      codAmountSnapshot: codSnapshot,
+      settledShopCodAmount: 0,
+      shippingFeeDeducted: 0,
+      returnFeeDeducted,
+      netItemAmount: roundMoney(-returnFeeDeducted),
+    };
+  }
+
+  const settledShopCodAmount = roundMoney(
+    order.settledShopCodAmount !== null && order.settledShopCodAmount !== undefined
+      ? Number(order.settledShopCodAmount)
+      : codSnapshot,
+  );
+  const isReceiver = order.feePayer === FeePayer.RECEIVER;
+  const platformFeeCollected = roundMoney(
+    order.platformFeeCollected !== null && order.platformFeeCollected !== undefined
+      ? Number(order.platformFeeCollected)
+      : isReceiver
+        ? totalFee
+        : 0,
+  );
+  const shippingFeeDeducted = isReceiver
+    ? roundMoney(Math.max(0, totalFee - platformFeeCollected))
+    : totalFee;
+  const netItemAmount = roundMoney(settledShopCodAmount - shippingFeeDeducted);
+
+  return {
+    orderStatusSnapshot: order.status,
+    codAmountSnapshot: codSnapshot,
+    settledShopCodAmount,
+    shippingFeeDeducted,
+    returnFeeDeducted: 0,
+    netItemAmount,
+  };
+}
+
+/**
+ * Computes period-level payout totals & cross-period debt carry-forward strictly per
+ * MASTER_PLAN_REVIEW.md Section 3.2:
+ *   grossPeriodNet = totalCodCollected - totalShippingFee - totalReturnFee
+ *   rawBalance     = grossPeriodNet - previousDebtBroughtForward
+ * - rawBalance > 0  -> PAID (netPayoutAmount = rawBalance, debtDeducted = previousDebt, newDebt = 0)
+ * - rawBalance == 0 -> SETTLED_DEBT_OFFSET (netPayoutAmount = 0, debtDeducted = previousDebt, newDebt = 0)
+ * - rawBalance < 0  -> DEBT_CARRIED_FORWARD (netPayoutAmount = 0, debtDeducted = max(0, grossPeriodNet), newDebt = abs(rawBalance))
+ */
+export function computePayoutPeriodSummary(
+  items: PayoutItemCalculation[],
+  previousDebtBroughtForward: number,
+): PayoutPeriodCalculation {
+  const prevDebt = roundMoney(Math.max(0, previousDebtBroughtForward));
+  const totalCodCollected = roundMoney(items.reduce((s, i) => s + i.settledShopCodAmount, 0));
+  const totalShippingFee = roundMoney(items.reduce((s, i) => s + i.shippingFeeDeducted, 0));
+  const totalReturnFee = roundMoney(items.reduce((s, i) => s + i.returnFeeDeducted, 0));
+  const grossPeriodNet = roundMoney(totalCodCollected - totalShippingFee - totalReturnFee);
+  const rawBalance = roundMoney(grossPeriodNet - prevDebt);
+
+  if (rawBalance > 0) {
+    return {
+      totalOrders: items.length,
+      totalCodCollected,
+      totalShippingFee,
+      totalReturnFee,
+      grossPeriodNet,
+      previousDebtBroughtForward: prevDebt,
+      rawBalance,
+      debtDeductedAmount: prevDebt,
+      newDebtCarriedForward: 0,
+      netPayoutAmount: rawBalance,
+      expectedTerminalStatus: CodPayoutStatus.PAID,
+    };
+  }
+
+  if (rawBalance === 0) {
+    return {
+      totalOrders: items.length,
+      totalCodCollected,
+      totalShippingFee,
+      totalReturnFee,
+      grossPeriodNet,
+      previousDebtBroughtForward: prevDebt,
+      rawBalance: 0,
+      debtDeductedAmount: prevDebt,
+      newDebtCarriedForward: 0,
+      netPayoutAmount: 0,
+      expectedTerminalStatus: CodPayoutStatus.SETTLED_DEBT_OFFSET,
+    };
+  }
+
+  // rawBalance < 0
+  return {
+    totalOrders: items.length,
+    totalCodCollected,
+    totalShippingFee,
+    totalReturnFee,
+    grossPeriodNet,
+    previousDebtBroughtForward: prevDebt,
+    rawBalance,
+    debtDeductedAmount: roundMoney(Math.max(0, grossPeriodNet)),
+    newDebtCarriedForward: roundMoney(Math.abs(rawBalance)),
+    netPayoutAmount: 0,
+    expectedTerminalStatus: CodPayoutStatus.DEBT_CARRIED_FORWARD,
   };
 }

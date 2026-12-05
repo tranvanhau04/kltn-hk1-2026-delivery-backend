@@ -1,14 +1,30 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Patch,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { UserRole } from '../entities/user.entity';
 import { SettlementsService } from './settlements.service';
 import { ShopDebtLedgerService } from './shop-debt-ledger.service';
+import { CodPayoutsService } from './cod-payouts.service';
 import { QueryShortfallsDto } from './dto/query-shortfalls.dto';
 import { ResolveShortfallDto } from './dto/resolve-shortfall.dto';
 import { QueryShopDebtLedgerDto } from './dto/query-shop-debt-ledger.dto';
 import { RecordDebtPaymentDto } from './dto/record-debt-payment.dto';
+import { CreatePayoutDto } from './dto/create-payout.dto';
+import { QueryPayoutsDto } from './dto/query-payouts.dto';
+import { MarkPayoutPaidDto } from './dto/mark-payout-paid.dto';
+import { FinalizeOffsetPayoutDto } from './dto/finalize-offset-payout.dto';
+import { CancelPayoutDto } from './dto/cancel-payout.dto';
 
 @Controller('settlements')
 @Roles(UserRole.ADMIN)
@@ -16,6 +32,7 @@ export class SettlementsController {
   constructor(
     private readonly settlementsService: SettlementsService,
     private readonly shopDebtLedgerService: ShopDebtLedgerService,
+    private readonly codPayoutsService: CodPayoutsService,
   ) {}
 
   /**
@@ -80,5 +97,117 @@ export class SettlementsController {
     @CurrentUser() user: JwtPayload,
   ) {
     return this.shopDebtLedgerService.recordManualDebtPayment(customerId, dto, user);
+  }
+
+  // ─── Phase 5.4: COD Payout & Settlement Finalization ─────────────────────────
+
+  /**
+   * GET /api/settlements/shops/:customerId/eligible-orders
+   * ADMIN (any Shop) or CUSTOMER (own Shop only) — preview eligible COD orders & net payout estimate.
+   */
+  @Get('shops/:customerId/eligible-orders')
+  @Roles(UserRole.ADMIN, UserRole.CUSTOMER)
+  async getEligibleOrdersPreview(
+    @Param('customerId') customerId: string,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.codPayoutsService.getEligibleOrdersPreview(customerId, user);
+  }
+
+  /**
+   * POST /api/settlements/payouts
+   * ADMIN only — create a DRAFT COD payout locking eligible orders into PAYOUT_PROCESSING.
+   */
+  @Post('payouts')
+  @HttpCode(HttpStatus.CREATED)
+  @Roles(UserRole.ADMIN)
+  async createPayout(@Body() dto: CreatePayoutDto, @CurrentUser() user: JwtPayload) {
+    return this.codPayoutsService.createPayout(dto, user);
+  }
+
+  /**
+   * GET /api/settlements/payouts
+   * ADMIN only — paginated list of all COD payouts across Shops.
+   */
+  @Get('payouts')
+  @Roles(UserRole.ADMIN)
+  async listPayouts(@Query() query: QueryPayoutsDto) {
+    return this.codPayoutsService.listPayouts(query);
+  }
+
+  /**
+   * GET /api/settlements/shops/:customerId/payouts
+   * ADMIN (any Shop) or CUSTOMER (own Shop only) — paginated payout history for a Shop.
+   */
+  @Get('shops/:customerId/payouts')
+  @Roles(UserRole.ADMIN, UserRole.CUSTOMER)
+  async listShopPayouts(
+    @Param('customerId') customerId: string,
+    @Query() query: QueryPayoutsDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.codPayoutsService.listPayouts(query, customerId, user);
+  }
+
+  /**
+   * GET /api/settlements/payouts/:id
+   * ADMIN or owning CUSTOMER — full payout detail with items and linked Shop Debt Ledger entries.
+   */
+  @Get('payouts/:id')
+  @Roles(UserRole.ADMIN, UserRole.CUSTOMER)
+  async getPayoutDetail(@Param('id') payoutId: string, @CurrentUser() user: JwtPayload) {
+    return this.codPayoutsService.getPayoutDetail(payoutId, user);
+  }
+
+  /**
+   * PATCH /api/settlements/payouts/:id/confirm
+   * ADMIN only — transition DRAFT -> CONFIRMED.
+   */
+  @Patch('payouts/:id/confirm')
+  @Roles(UserRole.ADMIN)
+  async confirmPayout(@Param('id') payoutId: string, @CurrentUser() user: JwtPayload) {
+    return this.codPayoutsService.confirmPayout(payoutId, user);
+  }
+
+  /**
+   * PATCH /api/settlements/payouts/:id/mark-paid
+   * ADMIN only — finalize CONFIRMED -> PAID (netPayoutAmount > 0, requires paymentReference).
+   */
+  @Patch('payouts/:id/mark-paid')
+  @Roles(UserRole.ADMIN)
+  async markPayoutPaid(
+    @Param('id') payoutId: string,
+    @Body() dto: MarkPayoutPaidDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.codPayoutsService.markPayoutPaid(payoutId, dto, user);
+  }
+
+  /**
+   * PATCH /api/settlements/payouts/:id/finalize-offset
+   * ADMIN only — finalize CONFIRMED -> SETTLED_DEBT_OFFSET | DEBT_CARRIED_FORWARD (netPayoutAmount === 0).
+   */
+  @Patch('payouts/:id/finalize-offset')
+  @Roles(UserRole.ADMIN)
+  async finalizeOffsetPayout(
+    @Param('id') payoutId: string,
+    @Body() dto: FinalizeOffsetPayoutDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.codPayoutsService.finalizeOffsetPayout(payoutId, dto, user);
+  }
+
+  /**
+   * PATCH /api/settlements/payouts/:id/cancel
+   * ADMIN only — cancel DRAFT/CONFIRMED payout, preserve history, and restore orders.
+   */
+  @Patch('payouts/:id/cancel')
+  @Roles(UserRole.ADMIN)
+  async cancelPayout(
+    @Param('id') payoutId: string,
+    @Body() dto: CancelPayoutDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.codPayoutsService.cancelPayout(payoutId, dto, user);
   }
 }
