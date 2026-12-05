@@ -20,6 +20,9 @@
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "simulate:driver": "node scripts/simulate-driver-gps.js",
     "simulate:all": "node scripts/simulate-driver-gps.js --all",
+    "typeorm": "typeorm-ts-node-commonjs -d src/database/data-source.ts",
+    "migration:run": "typeorm-ts-node-commonjs migration:run -d src/database/data-source.ts",
+    "migration:revert": "typeorm-ts-node-commonjs migration:revert -d src/database/data-source.ts",
     "seed:full": "ts-node src/database/seeds/full-production-seeder.ts"
   },
   "dependencies": {

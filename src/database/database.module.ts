@@ -14,6 +14,12 @@ import { PasswordReset } from '../entities/password-reset.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Shift } from '../entities/shift.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
+import { CustomerAddress } from '../entities/customer-address.entity';
+import { PricingRule } from '../entities/pricing-rule.entity';
+import { PickupTask } from '../entities/pickup-task.entity';
+import { CodPayout } from '../entities/cod-payout.entity';
+import { CodPayoutItem } from '../entities/cod-payout-item.entity';
+import { ShopDebtLedger } from '../entities/shop-debt-ledger.entity';
 
 @Module({
   imports: [
@@ -39,6 +45,12 @@ import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
         OrderStatusHistory,
         Shift,
         ProofOfDelivery,
+        CustomerAddress,
+        PricingRule,
+        PickupTask,
+        CodPayout,
+        CodPayoutItem,
+        ShopDebtLedger,
       ],
       synchronize: false, // schema already created by init.sql
       logging: false,

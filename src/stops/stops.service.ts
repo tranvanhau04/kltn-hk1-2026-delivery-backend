@@ -12,7 +12,7 @@ import * as fs from 'fs';
 import { v4 as uuidv4 } from 'uuid';
 
 import { Stop } from '../entities/stop.entity';
-import { Order, OrderStatus } from '../entities/order.entity';
+import { CodSettlementStatus, Order, OrderStatus } from '../entities/order.entity';
 import { Route } from '../entities/route.entity';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
@@ -24,6 +24,11 @@ import { SubmitPodDto } from './dto/submit-pod.dto';
 import { FailStopDto } from './dto/fail-stop.dto';
 import { validateImageDetailed } from './utils/validate-image-magic';
 import { S3Service } from '../s3/s3.service';
+import {
+  evaluatePodCodCollection,
+  getExpectedDriverCollectAmount,
+  roundMoney,
+} from '../common/utils/cod-accounting.util';
 
 @Injectable()
 export class StopsService {
@@ -213,76 +218,27 @@ export class StopsService {
       throw new ConflictException('Đơn hàng đã bị hủy, không thể thực hiện giao nhận.');
     }
 
-    const expectedCod = Number(order.codAmount) || 0;
-    let finalCod = expectedCod;
+    const expectedCod = getExpectedDriverCollectAmount(order);
 
     if (dto.codCollected !== undefined && dto.codCollected !== null) {
-      const collected = Number(dto.codCollected);
+      const collected = roundMoney(Number(dto.codCollected));
       if (isNaN(collected) || collected < 0 || collected > expectedCod) {
         throw new BadRequestException(
           `Số tiền COD thực thu (${collected}) không hợp lệ (phải từ 0 đến ${expectedCod})`,
         );
       }
-      finalCod = collected;
     }
 
     // Upload ảnh lên S3 Private Bucket trước khi mở DB Transaction (sử dụng format đã xác thực)
     const { key: photoKey } = await this.s3Service.uploadFile(file, 'pod', validation.format);
 
-    // 5. Execute Database Transaction
+    // 5. Execute Database Transaction with Canonical Lock Order: shifts -> orders -> stops
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
     try {
-      // 5.1. Create or Update ProofOfDelivery record (Lưu Object Key: pod/pod-xxx.jpg)
-      let pod: ProofOfDelivery;
-      if (existingPod) {
-        existingPod.photoUrl = photoKey;
-        existingPod.codCollected = finalCod;
-        existingPod.failureReason = null;
-        existingPod.rescheduledDate = null;
-        existingPod.confirmedAt = new Date();
-        pod = await queryRunner.manager.save(existingPod);
-      } else {
-        pod = queryRunner.manager.create(ProofOfDelivery, {
-          id: uuidv4(),
-          stopId: stop.id,
-          photoUrl: photoKey,
-          codCollected: finalCod,
-          failureReason: null,
-          rescheduledDate: null,
-          confirmedAt: new Date(),
-        });
-        await queryRunner.manager.save(pod);
-      }
-
-      // 5.2. Update Stop: status = 'COMPLETED'
-      stop.status = 'COMPLETED';
-      if (!stop.arrivedAt) {
-        stop.arrivedAt = new Date();
-      }
-      await queryRunner.manager.save(stop);
-
-      // 5.3. Update Order: status = DELIVERED
-      order.status = OrderStatus.DELIVERED;
-      order.updatedAt = new Date();
-      await queryRunner.manager.save(order);
-
-      // 5.4. Append OrderStatusHistory
-      const noteText = dto.notes?.trim()
-        ? `Giao thành công: ${dto.notes.trim()}`
-        : 'Giao hàng thành công';
-      const history = queryRunner.manager.create(OrderStatusHistory, {
-        id: uuidv4(),
-        orderId: order.id,
-        status: OrderStatus.DELIVERED,
-        note: noteText,
-        createdAt: new Date(),
-      });
-      await queryRunner.manager.save(history);
-
-      // 5.5. Accumulate COD in active driver shift — PESSIMISTIC LOCK
+      // 5.1. Lock active OPEN shift first (Canonical Lock Order: shifts -> orders -> stops)
       // Require an OPEN shift so collected COD cash is never orphaned from shift reconciliation
       const activeShift = await queryRunner.manager.findOne(Shift, {
         where: { driverId: route.driverId, status: ShiftStatus.OPEN },
@@ -296,6 +252,113 @@ export class StopsService {
         );
       }
 
+      // 5.2. Lock Order (pessimistic_write) and re-validate status & COD bounds
+      const lockedOrder = await queryRunner.manager.findOne(Order, {
+        where: { id: order.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!lockedOrder) {
+        throw new NotFoundException(`Không tìm thấy đơn hàng với id=${order.id}`);
+      }
+
+      if (lockedOrder.status === OrderStatus.CANCELLED) {
+        throw new ConflictException('Đơn hàng đã bị hủy, không thể thực hiện giao nhận.');
+      }
+
+      // 5.3. Lock Stop (pessimistic_write) and re-verify idempotency inside transaction
+      const lockedStop = await queryRunner.manager.findOne(Stop, {
+        where: { id: stopId },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!lockedStop) {
+        throw new NotFoundException(`Không tìm thấy điểm dừng với id=${stopId}`);
+      }
+
+      if (lockedStop.status === 'COMPLETED') {
+        throw new ConflictException(
+          'Điểm dừng này đã được giao hàng thành công trước đó (tránh ghi nhận 2 lần).',
+        );
+      }
+
+      const lockedExpectedCod = getExpectedDriverCollectAmount(lockedOrder);
+      let finalCod = lockedExpectedCod;
+
+      if (dto.codCollected !== undefined && dto.codCollected !== null) {
+        const collected = roundMoney(Number(dto.codCollected));
+        if (isNaN(collected) || collected < 0 || collected > lockedExpectedCod) {
+          throw new BadRequestException(
+            `Số tiền COD thực thu (${collected}) không hợp lệ (phải từ 0 đến ${lockedExpectedCod})`,
+          );
+        }
+        finalCod = collected;
+      }
+
+      const codEvaluation = evaluatePodCodCollection(lockedExpectedCod, finalCod);
+      const now = new Date();
+
+      // 5.4. Create or Update ProofOfDelivery record (Lưu Object Key: pod/pod-xxx.jpg)
+      const txExistingPod =
+        (await queryRunner.manager.findOne(ProofOfDelivery, {
+          where: { stopId: lockedStop.id },
+        })) ?? existingPod;
+
+      let pod: ProofOfDelivery;
+      if (txExistingPod) {
+        txExistingPod.photoUrl = photoKey;
+        txExistingPod.codCollected = finalCod;
+        txExistingPod.failureReason = null;
+        txExistingPod.rescheduledDate = null;
+        txExistingPod.confirmedAt = now;
+        pod = await queryRunner.manager.save(txExistingPod);
+      } else {
+        pod = queryRunner.manager.create(ProofOfDelivery, {
+          id: uuidv4(),
+          stopId: lockedStop.id,
+          photoUrl: photoKey,
+          codCollected: finalCod,
+          failureReason: null,
+          rescheduledDate: null,
+          confirmedAt: now,
+        });
+        await queryRunner.manager.save(pod);
+      }
+
+      // 5.5. Update Stop: status = 'COMPLETED'
+      lockedStop.status = 'COMPLETED';
+      if (!lockedStop.arrivedAt) {
+        lockedStop.arrivedAt = now;
+      }
+      await queryRunner.manager.save(lockedStop);
+
+      // 5.6. Update Order: status = DELIVERED + COD settlement & shortfall evaluation
+      lockedOrder.status = OrderStatus.DELIVERED;
+      lockedOrder.codSettlementStatus = codEvaluation.codSettlementStatus;
+      lockedOrder.shortfallAmount = codEvaluation.shortfallAmount;
+      lockedOrder.settledShopCodAmount = codEvaluation.settledShopCodAmount;
+      lockedOrder.platformFeeCollected = codEvaluation.platformFeeCollected;
+      lockedOrder.updatedAt = now;
+      await queryRunner.manager.save(lockedOrder);
+
+      // 5.7. Append OrderStatusHistory
+      const baseNote = dto.notes?.trim()
+        ? `Giao thành công: ${dto.notes.trim()}`
+        : 'Giao hàng thành công';
+      const noteText =
+        codEvaluation.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW
+          ? `${baseNote} — Thu thiếu COD: thực thu ${finalCod.toLocaleString('vi-VN')} / phải thu ${lockedExpectedCod.toLocaleString('vi-VN')} VNĐ (chờ duyệt đối soát)`
+          : baseNote;
+      const history = queryRunner.manager.create(OrderStatusHistory, {
+        id: uuidv4(),
+        orderId: lockedOrder.id,
+        status: OrderStatus.DELIVERED,
+        note: noteText,
+        createdAt: now,
+      });
+      await queryRunner.manager.save(history);
+
+      // 5.8. Accumulate ACTUAL collected COD (finalCod) into locked activeShift
       if (finalCod > 0) {
         await queryRunner.manager.increment(
           Shift,
@@ -303,11 +366,18 @@ export class StopsService {
           'codCollected',
           finalCod,
         );
-        activeShift.codCollected = Number(activeShift.codCollected || 0) + finalCod;
+        activeShift.codCollected = roundMoney(Number(activeShift.codCollected || 0) + finalCod);
       }
-      const shiftCodTotal = Number(activeShift.codCollected);
+      const shiftCodTotal = roundMoney(Number(activeShift.codCollected));
 
-      // 5.6. Transition route status (PLANNED -> IN_PROGRESS, or COMPLETED when all stops done)
+      // 5.9. Ensure route is linked to activeShift so reconciliation can trace every delivered POD
+      let routeDirty = false;
+      if (!route.shiftId) {
+        route.shiftId = activeShift.id;
+        routeDirty = true;
+      }
+
+      // 5.10. Transition route status (PLANNED -> IN_PROGRESS, or COMPLETED when all stops done)
       const pendingStopsCount = await queryRunner.manager.count(Stop, {
         where: {
           routeId: route.id,
@@ -317,7 +387,7 @@ export class StopsService {
 
       if (pendingStopsCount === 0) {
         route.status = 'COMPLETED';
-        await queryRunner.manager.save(route);
+        routeDirty = true;
         // Reset driver back to ONLINE_READY since activeShift is still OPEN
         await queryRunner.manager.update(
           Driver,
@@ -326,6 +396,10 @@ export class StopsService {
         );
       } else if (route.status === 'PLANNED') {
         route.status = 'IN_PROGRESS';
+        routeDirty = true;
+      }
+
+      if (routeDirty) {
         await queryRunner.manager.save(route);
       }
 
@@ -337,10 +411,13 @@ export class StopsService {
       return {
         success: true,
         data: {
-          stopId: stop.id,
-          stopStatus: stop.status,
-          orderStatus: order.status,
+          stopId: lockedStop.id,
+          stopStatus: lockedStop.status,
+          orderStatus: lockedOrder.status,
           codCollected: finalCod,
+          expectedCollectAmount: lockedExpectedCod,
+          shortfallAmount: codEvaluation.shortfallAmount,
+          codSettlementStatus: lockedOrder.codSettlementStatus,
           shiftCodCollected: shiftCodTotal,
           photoUrl: presignedUrl,
         },
@@ -616,6 +693,16 @@ export class StopsService {
               weightKg: Number(stop.order.weightKg),
               volumeM3: Number(stop.order.volumeM3),
               codAmount: Number(stop.order.codAmount),
+              deliveryFee: Number(stop.order.deliveryFee ?? 0),
+              insuranceFee: Number(stop.order.insuranceFee ?? 0),
+              feePayer: stop.order.feePayer ?? 'SENDER',
+              driverCollectAmount:
+                stop.order.driverCollectAmount !== undefined &&
+                stop.order.driverCollectAmount !== null
+                  ? Number(stop.order.driverCollectAmount)
+                  : Number(stop.order.codAmount ?? 0),
+              codSettlementStatus: stop.order.codSettlementStatus ?? CodSettlementStatus.NONE,
+              shortfallAmount: Number(stop.order.shortfallAmount ?? 0),
               status: stop.order.status,
               rescheduledDate,
               failureReason,

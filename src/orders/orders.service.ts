@@ -9,7 +9,13 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, Brackets } from 'typeorm';
 import * as xlsx from 'xlsx';
 import * as crypto from 'crypto';
-import { Order, OrderStatus } from '../entities/order.entity';
+import {
+  CodSettlementStatus,
+  FeePayer,
+  Order,
+  OrderSource,
+  OrderStatus,
+} from '../entities/order.entity';
 import { Depot } from '../entities/depot.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Stop } from '../entities/stop.entity';
@@ -220,12 +226,16 @@ export class OrdersService {
     order.weightKg = dto.weightKg && Number(dto.weightKg) > 0 ? Number(dto.weightKg) : 1.0;
     order.volumeM3 = dto.volumeM3 && Number(dto.volumeM3) > 0 ? Number(dto.volumeM3) : 0.01;
     order.codAmount = dto.codAmount ?? 0;
+    order.driverCollectAmount = order.codAmount;
+    order.codSettlementStatus =
+      order.codAmount > 0 ? CodSettlementStatus.PENDING_COLLECTION : CodSettlementStatus.NONE;
     order.senderName = dto.senderName ?? null;
     order.senderPhone = dto.senderPhone ?? null;
     order.deliveryFee = dto.deliveryFee ?? 25000;
     order.notes = dto.notes ?? null;
     order.zoneId = dto.zoneId ?? null;
     order.depotId = dto.depotId ?? null;
+    order.source = OrderSource.ADMIN;
     order.status = OrderStatus.NEW;
 
     let lat = dto.latitude;
@@ -304,6 +314,14 @@ export class OrdersService {
     if (dto.volumeM3 !== undefined) order.volumeM3 = dto.volumeM3;
     if (dto.codAmount !== undefined) order.codAmount = dto.codAmount;
     if (dto.deliveryFee !== undefined) order.deliveryFee = dto.deliveryFee;
+    if (dto.codAmount !== undefined || dto.deliveryFee !== undefined) {
+      order.driverCollectAmount =
+        order.feePayer === FeePayer.RECEIVER
+          ? Number(order.codAmount ?? 0) +
+            Number(order.deliveryFee ?? 0) +
+            Number(order.insuranceFee ?? 0)
+          : Number(order.codAmount ?? 0);
+    }
     if (dto.senderName !== undefined) order.senderName = dto.senderName;
     if (dto.senderPhone !== undefined) order.senderPhone = dto.senderPhone;
     if (dto.notes !== undefined) order.notes = dto.notes;
@@ -528,7 +546,11 @@ export class OrdersService {
         order.weightKg = Number(row.weight_kg);
         order.volumeM3 = Number(row.volume_m3);
         order.codAmount = row.cod_amount ? Number(row.cod_amount) : 0;
+        order.driverCollectAmount = order.codAmount;
+        order.codSettlementStatus =
+          order.codAmount > 0 ? CodSettlementStatus.PENDING_COLLECTION : CodSettlementStatus.NONE;
         order.zoneId = row.zone_id ? String(row.zone_id) : null;
+        order.source = OrderSource.EXCEL;
         order.status = OrderStatus.NEW;
 
         let lat = Number(row.latitude);

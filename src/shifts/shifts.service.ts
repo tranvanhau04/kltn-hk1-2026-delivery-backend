@@ -13,7 +13,7 @@ import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { Route } from '../entities/route.entity';
 import { Stop } from '../entities/stop.entity';
-import { Order, OrderStatus } from '../entities/order.entity';
+import { CodSettlementStatus, Order, OrderStatus } from '../entities/order.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Depot } from '../entities/depot.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
@@ -21,6 +21,7 @@ import { User } from '../entities/user.entity';
 import { OpenShiftDto } from './dto/open-shift.dto';
 import { CloseShiftDto } from './dto/close-shift.dto';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { getExpectedDriverCollectAmount, roundMoney } from '../common/utils/cod-accounting.util';
 
 /**
  * ShiftsService — driver shift lifecycle management and active route retrieval.
@@ -410,6 +411,16 @@ export class ShiftsService {
                   weightKg: Number(s.order.weightKg),
                   volumeM3: Number(s.order.volumeM3),
                   codAmount: Number(s.order.codAmount),
+                  deliveryFee: Number(s.order.deliveryFee ?? 0),
+                  insuranceFee: Number(s.order.insuranceFee ?? 0),
+                  feePayer: s.order.feePayer ?? 'SENDER',
+                  driverCollectAmount:
+                    s.order.driverCollectAmount !== undefined &&
+                    s.order.driverCollectAmount !== null
+                      ? Number(s.order.driverCollectAmount)
+                      : Number(s.order.codAmount ?? 0),
+                  codSettlementStatus: s.order.codSettlementStatus ?? CodSettlementStatus.NONE,
+                  shortfallAmount: Number(s.order.shortfallAmount ?? 0),
                   status: s.order.status,
                   rescheduledDate,
                   failureReason,
@@ -426,7 +437,7 @@ export class ShiftsService {
 
   /**
    * Returns a summary dashboard for the authenticated driver.
-   * Used by mobile Frame 16: shift status card, order counters, COD balance.
+   * Used by mobile Frame 16: shift status card, order counters, and true POD/shift COD balance.
    */
   async getShiftSummary(user: JwtPayload) {
     const driver = await this.resolveDriver(user);
@@ -442,7 +453,10 @@ export class ShiftsService {
     let assignedOrdersCount = 0;
     let deliveredOrdersCount = 0;
     let failedOrdersCount = 0;
-    let pendingCodAmount = 0;
+    let expectedCodAmount = 0;
+    let collectedFromPods = 0;
+    let hasPodData = false;
+    let shortfallOrdersCount = 0;
 
     // Find the latest active route
     const activeStatuses = ['ASSIGNED', 'IN_PROGRESS', 'CONFIRMED', 'PLANNED'];
@@ -453,9 +467,26 @@ export class ShiftsService {
       .orderBy('route.created_at', 'DESC')
       .getOne();
 
+    // Inspect active route, or all routes linked to the OPEN shift if active route already completed
+    let routeIdsToInspect: string[] = [];
     if (route) {
+      routeIdsToInspect = [route.id];
+    } else if (activeShift && typeof this.routeRepo.find === 'function') {
+      const shiftRoutes = await this.routeRepo.find({
+        where: { shiftId: activeShift.id },
+        order: { createdAt: 'DESC' },
+      });
+      if (Array.isArray(shiftRoutes) && shiftRoutes.length > 0) {
+        routeIdsToInspect = shiftRoutes.map((r) => r.id);
+      }
+    }
+
+    if (routeIdsToInspect.length > 0) {
       const stops = await this.stopRepo.find({
-        where: { routeId: route.id },
+        where:
+          routeIdsToInspect.length === 1
+            ? { routeId: routeIdsToInspect[0] }
+            : { routeId: In(routeIdsToInspect) },
         relations: ['order'],
       });
 
@@ -471,11 +502,69 @@ export class ShiftsService {
           s.order?.status === OrderStatus.CANCELLED,
       ).length;
 
-      pendingCodAmount = deliveredStops.reduce(
-        (sum, s) => sum + (s.order ? Number(s.order.codAmount) : 0),
-        0,
+      expectedCodAmount = roundMoney(
+        deliveredStops.reduce(
+          (sum, s) => sum + (s.order ? getExpectedDriverCollectAmount(s.order) : 0),
+          0,
+        ),
       );
+
+      const deliveredStopIds = deliveredStops.map((s) => s.id);
+      let podMap = new Map<string, ProofOfDelivery>();
+      if (this.podRepo && deliveredStopIds.length > 0) {
+        const pods = await this.podRepo.findBy({ stopId: In(deliveredStopIds) });
+        if (Array.isArray(pods) && pods.length > 0) {
+          hasPodData = true;
+          podMap = new Map(pods.map((p) => [p.stopId, p]));
+        }
+      }
+
+      if (hasPodData) {
+        let podSum = 0;
+        for (const stop of deliveredStops) {
+          const expected = stop.order ? getExpectedDriverCollectAmount(stop.order) : 0;
+          const pod = podMap.get(stop.id);
+          const actual = pod ? roundMoney(Number(pod.codCollected || 0)) : 0;
+          podSum += actual;
+          if (
+            stop.order?.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW ||
+            (expected > 0 && actual < expected)
+          ) {
+            shortfallOrdersCount++;
+          }
+        }
+        collectedFromPods = roundMoney(podSum);
+      } else {
+        for (const stop of deliveredStops) {
+          if (stop.order?.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW) {
+            shortfallOrdersCount++;
+          }
+        }
+      }
     }
+
+    const shiftCodCollected = activeShift ? roundMoney(Number(activeShift.codCollected || 0)) : 0;
+    const submittedCodAmount = activeShift ? roundMoney(Number(activeShift.codSubmitted || 0)) : 0;
+
+    let collectedCodAmount: number;
+    if (hasPodData) {
+      collectedCodAmount =
+        activeShift && shiftCodCollected > collectedFromPods
+          ? shiftCodCollected
+          : collectedFromPods;
+    } else if (activeShift && shiftCodCollected > 0) {
+      collectedCodAmount = shiftCodCollected;
+    } else if (!this.podRepo) {
+      collectedCodAmount = expectedCodAmount;
+    } else {
+      collectedCodAmount = 0;
+    }
+
+    const discrepancyAmount = roundMoney(collectedCodAmount - submittedCodAmount);
+    const pendingCodAmount = roundMoney(Math.max(0, discrepancyAmount));
+    const podShortfallAmount = hasPodData
+      ? roundMoney(Math.max(0, expectedCodAmount - collectedFromPods))
+      : 0;
 
     return {
       shiftStatus: freshDriver?.currentShiftStatus ?? DriverShiftStatus.OFFLINE,
@@ -484,6 +573,12 @@ export class ShiftsService {
       deliveredOrdersCount,
       failedOrdersCount,
       pendingCodAmount,
+      expectedCodAmount,
+      collectedCodAmount,
+      submittedCodAmount,
+      discrepancyAmount,
+      podShortfallAmount,
+      shortfallOrdersCount,
     };
   }
 

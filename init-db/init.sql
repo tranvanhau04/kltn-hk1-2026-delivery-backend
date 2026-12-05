@@ -37,14 +37,14 @@ SET FOREIGN_KEY_CHECKS = 1;
 CREATE TABLE `users` (
     `id` VARCHAR(36) PRIMARY KEY,
     `full_name` VARCHAR(100) NOT NULL,
-    `email` VARCHAR(150) NOT NULL UNIQUE,
+    `email` VARCHAR(150) NULL UNIQUE,
     `phone` VARCHAR(20) NOT NULL UNIQUE,
     `password_hash` VARCHAR(255) NOT NULL,
     `role` VARCHAR(20) NOT NULL,
     `status` VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
     `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    CONSTRAINT `chk_user_role` CHECK (`role` IN ('ADMIN', 'DISPATCHER', 'DRIVER')),
+    CONSTRAINT `chk_user_role` CHECK (`role` IN ('ADMIN', 'DISPATCHER', 'DRIVER', 'CUSTOMER')),
     CONSTRAINT `chk_user_status` CHECK (`status` IN ('ACTIVE', 'INACTIVE', 'LOCKED'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -134,6 +134,7 @@ CREATE TABLE `shifts` (
 CREATE TABLE `orders` (
     `id`               VARCHAR(36)    NOT NULL PRIMARY KEY,
     `code`             VARCHAR(50)    NOT NULL UNIQUE,
+    `customer_id`      VARCHAR(36)    NULL     COMMENT 'khách hàng đặt đơn online (nullable)',
     `depot_id`         VARCHAR(36)    NULL     COMMENT 'bưu cục / kho hàng',
     `driver_id`        VARCHAR(36)    NULL     COMMENT 'tài xế phụ trách',
     `dispatcher_id`    VARCHAR(36)    NULL     COMMENT 'dispatcher quản lý đơn hàng',
@@ -146,9 +147,13 @@ CREATE TABLE `orders` (
     `weight_kg`        DECIMAL(8, 2)  NOT NULL,
     `volume_m3`        DECIMAL(8, 3)  NOT NULL,
     `cod_amount`       DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+    `item_name`        VARCHAR(255)   NULL     COMMENT 'tên hàng hóa',
+    `declared_value`   DECIMAL(12, 2) NOT NULL DEFAULT 0.00 COMMENT 'giá trị khai báo hàng hóa',
+    `source`           VARCHAR(20)    NOT NULL DEFAULT 'ADMIN' COMMENT 'nguồn tạo đơn: ADMIN | EXCEL | ONLINE',
     `status`           VARCHAR(20)    NOT NULL DEFAULT 'NEW',
     `created_at`       TIMESTAMP      NOT NULL DEFAULT CURRENT_TIMESTAMP,
     `updated_at`       TIMESTAMP      NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    CONSTRAINT `fk_order_customer`    FOREIGN KEY (`customer_id`)   REFERENCES `users`  (`id`) ON DELETE SET NULL,
     CONSTRAINT `fk_order_dispatcher`  FOREIGN KEY (`dispatcher_id`) REFERENCES `users`  (`id`) ON DELETE SET NULL,
     CONSTRAINT `fk_order_zone`        FOREIGN KEY (`zone_id`)       REFERENCES `zones`  (`id`) ON DELETE SET NULL,
     CONSTRAINT `chk_order_coords_lat` CHECK (`latitude`  BETWEEN -90  AND 90),
@@ -259,6 +264,8 @@ CREATE TABLE `reports` (
 -- ============================================================================
 CREATE INDEX `idx_users_role_status`    ON `users`                  (`role`, `status`);
 CREATE INDEX `idx_orders_status`        ON `orders`                 (`status`);
+CREATE INDEX `idx_orders_customer_id`   ON `orders`                 (`customer_id`);
+CREATE INDEX `idx_orders_source`        ON `orders`                 (`source`);
 CREATE INDEX `idx_orders_driver_id`     ON `orders`                 (`driver_id`);
 CREATE INDEX `idx_orders_depot_id`      ON `orders`                 (`depot_id`);
 CREATE INDEX `idx_orders_zone`          ON `orders`                 (`zone_id`);

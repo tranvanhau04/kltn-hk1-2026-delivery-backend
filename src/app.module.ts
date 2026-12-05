@@ -24,6 +24,13 @@ import { CacheModule } from '@nestjs/cache-manager';
 import { redisStore } from 'cache-manager-redis-yet';
 import { ReportsModule } from './reports/reports.module';
 import { AiAnalystModule } from './ai-analyst/ai-analyst.module';
+import { CustomerAddressesModule } from './customer-addresses/customer-addresses.module';
+import { PricingModule } from './pricing/pricing.module';
+import { CustomerOrdersModule } from './customer-orders/customer-orders.module';
+import { PublicTrackingModule } from './public-tracking/public-tracking.module';
+import { PickupsModule } from './pickups/pickups.module';
+import { HubModule } from './hub/hub.module';
+import { SettlementsModule } from './settlements/settlements.module';
 
 @Module({
   imports: [
@@ -94,6 +101,13 @@ import { AiAnalystModule } from './ai-analyst/ai-analyst.module';
     AiAnalystModule,
     StopsModule,
     S3Module,
+    CustomerAddressesModule,
+    PricingModule,
+    CustomerOrdersModule,
+    PublicTrackingModule,
+    PickupsModule,
+    HubModule,
+    SettlementsModule,
   ],
   controllers: [AppController],
   providers: [

@@ -1,9 +1,12 @@
-import { Entity, Column, PrimaryColumn, Index } from 'typeorm';
+import { Entity, Column, PrimaryColumn, Index, OneToMany } from 'typeorm';
+import { Order } from './order.entity';
+import { CustomerAddress } from './customer-address.entity';
 
 export enum UserRole {
   ADMIN = 'ADMIN',
   DISPATCHER = 'DISPATCHER',
   DRIVER = 'DRIVER',
+  CUSTOMER = 'CUSTOMER',
 }
 
 export enum UserStatus {
@@ -13,7 +16,7 @@ export enum UserStatus {
 }
 
 /**
- * Users table — used to get driver full_name, phone, email via JOIN, and for authentication / authorization.
+ * Users table — used to get driver/customer profile via JOIN, and for authentication / authorization.
  */
 @Entity('users')
 export class User {
@@ -24,8 +27,8 @@ export class User {
   fullName: string;
 
   @Index({ unique: true })
-  @Column({ name: 'email', type: 'varchar', length: 150, unique: true })
-  email: string;
+  @Column({ name: 'email', type: 'varchar', length: 150, unique: true, nullable: true })
+  email: string | null;
 
   @Index({ unique: true })
   @Column({ name: 'phone', type: 'varchar', length: 20, unique: true })
@@ -45,4 +48,10 @@ export class User {
 
   @Column({ name: 'updated_at', type: 'timestamp', default: () => 'CURRENT_TIMESTAMP' })
   updatedAt: Date;
+
+  @OneToMany(() => Order, (order) => order.customer)
+  orders?: Order[];
+
+  @OneToMany(() => CustomerAddress, (address) => address.customer)
+  addresses?: CustomerAddress[];
 }
