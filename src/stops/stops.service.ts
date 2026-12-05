@@ -213,7 +213,10 @@ export class StopsService {
       throw new ConflictException('Đơn hàng đã bị hủy, không thể thực hiện giao nhận.');
     }
 
-    const expectedCod = Number(order.codAmount) || 0;
+    const expectedCod =
+      order.driverCollectAmount !== undefined && order.driverCollectAmount !== null
+        ? Number(order.driverCollectAmount)
+        : Number(order.codAmount) || 0;
     let finalCod = expectedCod;
 
     if (dto.codCollected !== undefined && dto.codCollected !== null) {
@@ -616,6 +619,14 @@ export class StopsService {
               weightKg: Number(stop.order.weightKg),
               volumeM3: Number(stop.order.volumeM3),
               codAmount: Number(stop.order.codAmount),
+              deliveryFee: Number(stop.order.deliveryFee ?? 0),
+              insuranceFee: Number(stop.order.insuranceFee ?? 0),
+              feePayer: stop.order.feePayer ?? 'SENDER',
+              driverCollectAmount:
+                stop.order.driverCollectAmount !== undefined &&
+                stop.order.driverCollectAmount !== null
+                  ? Number(stop.order.driverCollectAmount)
+                  : Number(stop.order.codAmount ?? 0),
               status: stop.order.status,
               rescheduledDate,
               failureReason,

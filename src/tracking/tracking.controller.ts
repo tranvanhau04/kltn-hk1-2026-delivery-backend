@@ -344,7 +344,16 @@ export class TrackingController {
                 longitude: Number(s.order.longitude),
                 lat: Number(s.order.latitude),
                 lng: Number(s.order.longitude),
+                weightKg: Number(s.order.weightKg ?? 0),
+                volumeM3: Number(s.order.volumeM3 ?? 0),
                 codAmount: Number(s.order.codAmount),
+                deliveryFee: Number(s.order.deliveryFee ?? 0),
+                insuranceFee: Number(s.order.insuranceFee ?? 0),
+                feePayer: s.order.feePayer ?? 'SENDER',
+                driverCollectAmount:
+                  s.order.driverCollectAmount !== undefined && s.order.driverCollectAmount !== null
+                    ? Number(s.order.driverCollectAmount)
+                    : Number(s.order.codAmount ?? 0),
                 status: s.order.status,
                 rescheduledDate,
                 failureReason,
@@ -370,6 +379,13 @@ export class TrackingController {
             latitude: Number(s.order.latitude),
             longitude: Number(s.order.longitude),
             codAmount: Number(s.order.codAmount),
+            deliveryFee: Number(s.order.deliveryFee ?? 0),
+            insuranceFee: Number(s.order.insuranceFee ?? 0),
+            feePayer: s.order.feePayer ?? 'SENDER',
+            driverCollectAmount:
+              s.order.driverCollectAmount !== undefined && s.order.driverCollectAmount !== null
+                ? Number(s.order.driverCollectAmount)
+                : Number(s.order.codAmount ?? 0),
             status: s.order.status,
             stopStatus: s.status,
             sequenceNo: s.sequenceNo,
