@@ -486,7 +486,108 @@ describe('ReportsService', () => {
       expect(result.route?.id).toBe('route-1');
       expect(result.stops).toHaveLength(1);
       expect(result.stops[0].pod?.photoUrl).toBe('https://presigned.s3.url/image.jpg');
+      expect(result.stops[0].driverCollectAmount).toBe(500000);
       expect(mockS3Service.getPresignedUrl).toHaveBeenCalledWith('pod/sample.jpg');
+    });
+
+    it('should serialize authoritative driverCollectAmount, feePayer, deliveryFee, insuranceFee, codSettlementStatus and shortfallAmount for SENDER and RECEIVER orders', async () => {
+      const mockShift = {
+        id: 'shift-cod-align',
+        driverId: 'driver-1',
+        startTime: new Date(),
+        endTime: new Date(),
+        status: ShiftStatus.PENDING_SETTLEMENT,
+        startingCashCod: 0,
+        codCollected: 600000,
+        codSubmitted: 600000,
+        reconciledBy: null,
+        reconciledAt: null,
+        driver: { licensePlate: '59A-123.45', vehicleType: 'MOTORBIKE' },
+      };
+
+      mockShiftRepo.findOne.mockResolvedValue(mockShift);
+      mockDataSource.query
+        .mockResolvedValueOnce([{ full_name: 'Tài xế COD', phone: '0901234567' }])
+        .mockResolvedValueOnce([
+          {
+            id: 'route-cod',
+            total_distance_km: 12,
+            total_estimated_time_min: 40,
+            status: 'COMPLETED',
+          },
+        ])
+        .mockResolvedValueOnce([
+          {
+            stop_id: 'stop-sender',
+            sequence_no: 1,
+            stop_status: 'COMPLETED',
+            arrived_at: new Date(),
+            order_id: 'ord-sender',
+            order_code: 'ORD-SENDER',
+            receiver_name: 'Khách 1',
+            receiver_phone: '0901111111',
+            delivery_address: 'Địa chỉ 1',
+            cod_amount: 300000,
+            delivery_fee: 25000,
+            insurance_fee: 5000,
+            fee_payer: FeePayer.SENDER,
+            driver_collect_amount: 300000,
+            cod_settlement_status: CodSettlementStatus.COLLECTED_BY_DRIVER,
+            shortfall_amount: 0,
+            pod_id: 'pod-1',
+            pod_photo_url: null,
+            pod_cod_collected: 300000,
+            pod_failure_reason: null,
+            pod_confirmed_at: new Date(),
+          },
+          {
+            stop_id: 'stop-receiver',
+            sequence_no: 2,
+            stop_status: 'COMPLETED',
+            arrived_at: new Date(),
+            order_id: 'ord-receiver',
+            order_code: 'ORD-RECEIVER',
+            receiver_name: 'Khách 2',
+            receiver_phone: '0902222222',
+            delivery_address: 'Địa chỉ 2',
+            cod_amount: 300000,
+            delivery_fee: 25000,
+            insurance_fee: 5000,
+            fee_payer: FeePayer.RECEIVER,
+            driver_collect_amount: 330000,
+            cod_settlement_status: CodSettlementStatus.SHORTFALL_PENDING_REVIEW,
+            shortfall_amount: 30000,
+            pod_id: 'pod-2',
+            pod_photo_url: null,
+            pod_cod_collected: 300000,
+            pod_failure_reason: null,
+            pod_confirmed_at: new Date(),
+          },
+        ]);
+
+      const result = await service.getShiftDetail('shift-cod-align');
+
+      expect(result.stops).toHaveLength(2);
+      expect(result.stops[0]).toMatchObject({
+        orderCode: 'ORD-SENDER',
+        feePayer: FeePayer.SENDER,
+        codAmount: 300000,
+        deliveryFee: 25000,
+        insuranceFee: 5000,
+        driverCollectAmount: 300000,
+        codSettlementStatus: CodSettlementStatus.COLLECTED_BY_DRIVER,
+        shortfallAmount: 0,
+      });
+      expect(result.stops[1]).toMatchObject({
+        orderCode: 'ORD-RECEIVER',
+        feePayer: FeePayer.RECEIVER,
+        codAmount: 300000,
+        deliveryFee: 25000,
+        insuranceFee: 5000,
+        driverCollectAmount: 330000,
+        codSettlementStatus: CodSettlementStatus.SHORTFALL_PENDING_REVIEW,
+        shortfallAmount: 30000,
+      });
     });
   });
 

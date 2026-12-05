@@ -1,7 +1,7 @@
 import { Injectable, BadRequestException, NotFoundException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, In, EntityManager } from 'typeorm';
-import { CodSettlementStatus, Order, OrderStatus } from '../entities/order.entity';
+import { CodSettlementStatus, FeePayer, Order, OrderStatus } from '../entities/order.entity';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { ReconcileShiftDto } from './dto/reconcile-shift.dto';
@@ -226,6 +226,7 @@ export class ReportsService {
 
       return {
         shiftId: shift.id,
+        status: shift.status,
         driverName: realDriverName,
         licensePlate: shift.driver?.licensePlate || 'N/A',
         startTime: shift.startTime,
@@ -615,6 +616,12 @@ export class ReportsService {
       receiverPhone: string;
       deliveryAddress: string;
       codAmount: number;
+      deliveryFee: number;
+      insuranceFee: number;
+      feePayer: FeePayer;
+      driverCollectAmount: number;
+      codSettlementStatus: CodSettlementStatus | string;
+      shortfallAmount: number;
       pod: {
         photoUrl: string | null;
         codCollected: number;
@@ -640,6 +647,12 @@ export class ReportsService {
           receiver_phone: string;
           delivery_address: string;
           cod_amount: number;
+          delivery_fee?: number | null;
+          insurance_fee?: number | null;
+          fee_payer?: string | null;
+          driver_collect_amount?: number | null;
+          cod_settlement_status?: string | null;
+          shortfall_amount?: number | null;
           pod_id: string | null;
           pod_photo_url: string | null;
           pod_cod_collected: number | null;
@@ -658,6 +671,12 @@ export class ReportsService {
            o.receiver_phone,
            o.delivery_address,
            COALESCE(o.cod_amount, 0) AS cod_amount,
+           COALESCE(o.delivery_fee, 0) AS delivery_fee,
+           COALESCE(o.insurance_fee, 0) AS insurance_fee,
+           COALESCE(o.fee_payer, 'SENDER') AS fee_payer,
+           o.driver_collect_amount AS driver_collect_amount,
+           COALESCE(o.cod_settlement_status, 'NONE') AS cod_settlement_status,
+           COALESCE(o.shortfall_amount, 0) AS shortfall_amount,
            p.id AS pod_id,
            p.photo_url AS pod_photo_url,
            p.cod_collected AS pod_cod_collected,
@@ -682,6 +701,21 @@ export class ReportsService {
           ? await this.s3Service.getPresignedUrl(row.pod_photo_url)
           : null;
 
+        const feePayer = (row.fee_payer as FeePayer) || FeePayer.SENDER;
+        const codAmount = roundMoney(Number(row.cod_amount || 0));
+        const deliveryFee = roundMoney(Number(row.delivery_fee || 0));
+        const insuranceFee = roundMoney(Number(row.insurance_fee || 0));
+        const driverCollectAmount = getExpectedDriverCollectAmount({
+          codAmount,
+          deliveryFee,
+          insuranceFee,
+          feePayer,
+          driverCollectAmount:
+            row.driver_collect_amount !== undefined && row.driver_collect_amount !== null
+              ? Number(row.driver_collect_amount)
+              : (undefined as unknown as number),
+        });
+
         stopsDetail.push({
           stopId: row.stop_id,
           sequenceNo: row.sequence_no,
@@ -692,7 +726,14 @@ export class ReportsService {
           receiverName: row.receiver_name,
           receiverPhone: row.receiver_phone,
           deliveryAddress: row.delivery_address,
-          codAmount: Number(row.cod_amount || 0),
+          codAmount,
+          deliveryFee,
+          insuranceFee,
+          feePayer,
+          driverCollectAmount,
+          codSettlementStatus:
+            (row.cod_settlement_status as CodSettlementStatus) || CodSettlementStatus.NONE,
+          shortfallAmount: roundMoney(Number(row.shortfall_amount || 0)),
           pod: row.pod_id
             ? {
                 photoUrl: presignedPhotoUrl,
