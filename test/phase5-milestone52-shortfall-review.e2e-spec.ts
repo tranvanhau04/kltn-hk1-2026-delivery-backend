@@ -666,6 +666,11 @@ describe('Phase 5 Milestone 5.2 — Backend Shortfall Review (Live MySQL 8.0)', 
     const sf05StopId = await seedStop({ routeId, orderId: sf05OrderId, sequenceNo: 2 });
     await seedPod(sf05StopId, 10000);
 
+    const [payoutBefore] = await queryRows<CountRow>(`SELECT COUNT(*) AS cnt FROM cod_payouts`);
+    const [ledgerBefore] = await queryRows<CountRow>(
+      `SELECT COUNT(*) AS cnt FROM shop_debt_ledgers`,
+    );
+
     // Resolve SF-04
     const res04 = await request(app.getHttpServer())
       .post(`/api/settlements/orders/${sf04OrderId}/resolve-shortfall`)
@@ -702,11 +707,11 @@ describe('Phase 5 Milestone 5.2 — Backend Shortfall Review (Live MySQL 8.0)', 
     expect(body05.allocation.expectedNetItemAmount).toBe(-20000);
     expect(body05.allocation.accountingBalanced).toBe(true);
 
-    // Strictly verify ZERO payouts & ZERO shop_debt_ledgers created in Milestone 5.2
+    // Strictly verify ZERO new payouts & ZERO new shop_debt_ledgers created in Milestone 5.2
     const [payoutCnt] = await queryRows<CountRow>(`SELECT COUNT(*) AS cnt FROM cod_payouts`);
     const [ledgerCnt] = await queryRows<CountRow>(`SELECT COUNT(*) AS cnt FROM shop_debt_ledgers`);
-    expect(Number(payoutCnt.cnt)).toBe(0);
-    expect(Number(ledgerCnt.cnt)).toBe(0);
+    expect(Number(payoutCnt.cnt)).toBe(Number(payoutBefore.cnt));
+    expect(Number(ledgerCnt.cnt)).toBe(Number(ledgerBefore.cnt));
   });
 
   it('SF-06: SHIFT_SHORTFALL forbids ADJUST_SHOP_COD (400, zero DB mutation) and allows DRIVER_DEBT_CONFIRMED', async () => {

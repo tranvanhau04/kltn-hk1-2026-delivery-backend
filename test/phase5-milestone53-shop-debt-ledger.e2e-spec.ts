@@ -607,8 +607,11 @@ describe('Phase 5 Milestone 5.3 — Append-only Shop Debt Ledger (Live MySQL 8.0
       })
       .expect(400);
 
-    // 16. Zero cod_payouts created in Milestone 5.3
-    const [payoutCnt] = await queryRows<CountRow>(`SELECT COUNT(*) AS cnt FROM cod_payouts`);
+    // 16. Zero cod_payouts created for any Milestone 5.3 test shops
+    const [payoutCnt] = await queryRows<CountRow>(
+      `SELECT COUNT(*) AS cnt FROM cod_payouts WHERE customer_id IN (?, ?, ?)`,
+      [shopAId, shopBId, shopC.userId],
+    );
     expect(Number(payoutCnt.cnt)).toBe(0);
   });
 });
