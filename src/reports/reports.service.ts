@@ -1,7 +1,7 @@
 import { Injectable, BadRequestException, NotFoundException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, In } from 'typeorm';
-import { Order, OrderStatus } from '../entities/order.entity';
+import { Repository, DataSource, In, EntityManager } from 'typeorm';
+import { CodSettlementStatus, Order, OrderStatus } from '../entities/order.entity';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { ReconcileShiftDto } from './dto/reconcile-shift.dto';
@@ -11,6 +11,11 @@ import { S3Service } from '../s3/s3.service';
 import { ReportExporterFactory } from './exporters/report-exporter.factory';
 import * as ExcelJS from 'exceljs';
 import { startOfDay, endOfDay, startOfWeek, endOfWeek, startOfMonth, endOfMonth } from 'date-fns';
+import {
+  computeFullReconciledAllocation,
+  getExpectedDriverCollectAmount,
+  roundMoney,
+} from '../common/utils/cod-accounting.util';
 
 @Injectable()
 export class ReportsService {
@@ -245,12 +250,134 @@ export class ReportsService {
   }
 
   /**
-   * Reconcile shift with pessimistic write lock and transaction
-   * Guarantees atomicity and prevents concurrent reconciliation race conditions
+   * Loads delivered stops + POD cod_collected for the given shifts and locks their orders
+   * in deterministic ORDER BY id ASC order (Canonical Lock Order: shifts -> orders).
+   */
+  private async loadShiftOrdersAndPodsWithLock(
+    manager: EntityManager,
+    shiftIds: string[],
+  ): Promise<
+    Map<
+      string,
+      {
+        orders: Order[];
+        podCodByOrderId: Map<string, number>;
+        hasLinkedPods: boolean;
+        podCodTotal: number;
+      }
+    >
+  > {
+    const result = new Map<
+      string,
+      {
+        orders: Order[];
+        podCodByOrderId: Map<string, number>;
+        hasLinkedPods: boolean;
+        podCodTotal: number;
+      }
+    >();
+
+    for (const id of shiftIds) {
+      result.set(id, {
+        orders: [],
+        podCodByOrderId: new Map<string, number>(),
+        hasLinkedPods: false,
+        podCodTotal: 0,
+      });
+    }
+
+    if (shiftIds.length === 0 || typeof manager.query !== 'function') {
+      return result;
+    }
+
+    const placeholders = shiftIds.map(() => '?').join(', ');
+    const rows = await manager.query<
+      Array<{
+        shift_id: string;
+        order_id: string;
+        pod_cod_collected: string | number | null;
+      }>
+    >(
+      `SELECT
+         r.shift_id AS shift_id,
+         s.order_id AS order_id,
+         p.cod_collected AS pod_cod_collected
+       FROM routes r
+       INNER JOIN stops s ON s.route_id = r.id
+       LEFT JOIN proof_of_deliveries p ON p.stop_id = s.id
+       WHERE r.shift_id IN (${placeholders})
+         AND s.status = 'COMPLETED'`,
+      shiftIds,
+    );
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return result;
+    }
+
+    const orderIdsByShift = new Map<string, Set<string>>();
+    const allOrderIds = new Set<string>();
+
+    for (const row of rows) {
+      if (!row?.shift_id || !row?.order_id) continue;
+      const entry = result.get(row.shift_id);
+      if (!entry) continue;
+      entry.hasLinkedPods = true;
+      const podCollected = roundMoney(Number(row.pod_cod_collected || 0));
+      entry.podCodByOrderId.set(row.order_id, podCollected);
+
+      if (!orderIdsByShift.has(row.shift_id)) {
+        orderIdsByShift.set(row.shift_id, new Set<string>());
+      }
+      orderIdsByShift.get(row.shift_id)!.add(row.order_id);
+      allOrderIds.add(row.order_id);
+    }
+
+    const sortedOrderIds = Array.from(allOrderIds).sort();
+    if (sortedOrderIds.length === 0) {
+      return result;
+    }
+
+    const lockedOrders = await manager.find(Order, {
+      where: { id: In(sortedOrderIds) },
+      order: { id: 'ASC' },
+      lock: { mode: 'pessimistic_write' },
+    });
+
+    const orderById = new Map(lockedOrders.map((o) => [o.id, o]));
+
+    for (const [shiftId, orderIdSet] of orderIdsByShift.entries()) {
+      const entry = result.get(shiftId);
+      if (!entry) continue;
+      let totalPodCod = 0;
+      const sortedIds = Array.from(orderIdSet).sort();
+      for (const orderId of sortedIds) {
+        const order = orderById.get(orderId);
+        if (order && order.status === OrderStatus.DELIVERED) {
+          entry.orders.push(order);
+          totalPodCod += entry.podCodByOrderId.get(orderId) ?? 0;
+        }
+      }
+      entry.podCodTotal = roundMoney(totalPodCod);
+    }
+
+    return result;
+  }
+
+  /**
+   * Reconcile shift with pessimistic write lock and transaction (Canonical Lock Order: shifts -> orders).
+   * - Never overwrites cod_submitted with cod_collected.
+   * - Does NOT close shift as cleanly reconciled when submittedAmount != actualCodCollected.
+   * - Only promotes eligible full-POD orders to RECONCILED_AT_HUB when shift cash matches 100%.
+   * - Preserves SHORTFALL_PENDING_REVIEW orders for Milestone 5.2 Shortfall Review.
    */
   async reconcileShift(shiftId: string, dto: ReconcileShiftDto, user: JwtPayload) {
+    const submittedAmount = roundMoney(Number(dto.submittedAmount));
+    if (isNaN(submittedAmount) || submittedAmount < 0) {
+      throw new BadRequestException('Số tiền thực nộp không hợp lệ (phải >= 0)');
+    }
+
     return this.dataSource.transaction(async (manager) => {
-      // 1. Fetch shift with pessimistic locking to avoid concurrency anomalies
+      // 1. Lock shift first (Canonical Lock Order: shifts -> orders)
       const shift = await manager.findOne(Shift, {
         where: { id: shiftId },
         relations: ['driver'],
@@ -269,15 +396,89 @@ export class ReportsService {
         throw new BadRequestException('Ca làm việc này đã được đối soát trước đó');
       }
 
-      // 2. Update shift reconciliation info
-      shift.codSubmitted = dto.submittedAmount;
-      shift.reconciledBy = user.sub;
-      shift.reconciledAt = new Date();
-      shift.status = ShiftStatus.CLOSED;
+      // 2. Lock delivered orders belonging to this shift (ORDER BY id ASC) and read true POD COD
+      const shiftOrdersMap = await this.loadShiftOrdersAndPodsWithLock(manager, [shift.id]);
+      const shiftOrderData = shiftOrdersMap.get(shift.id)!;
 
+      const actualCodCollected = shiftOrderData.hasLinkedPods
+        ? shiftOrderData.podCodTotal
+        : roundMoney(Number(shift.codCollected || 0));
+
+      // Keep actual submitted amount intact — NEVER overwrite codSubmitted to match codCollected
+      shift.codSubmitted = submittedAmount;
+
+      const discrepancy = roundMoney(actualCodCollected - submittedAmount);
+      const now = new Date();
+      const reconciledOrderIds: string[] = [];
+      const shortfallOrderIds: string[] = [];
+      const ordersToSave: Order[] = [];
+
+      // 3. Discrepancy branch: do NOT close shift cleanly and do NOT mark orders RECONCILED_AT_HUB
+      if (discrepancy !== 0) {
+        shift.status = ShiftStatus.PENDING_SETTLEMENT;
+        shift.reconciledBy = null;
+        shift.reconciledAt = null;
+        await manager.save(Shift, shift);
+
+        if (
+          shift.driver &&
+          (shift.driver.currentShiftStatus as unknown as DriverShiftStatus) !==
+            DriverShiftStatus.OFFLINE
+        ) {
+          shift.driver.currentShiftStatus = DriverShiftStatus.OFFLINE;
+          await manager.save(Driver, shift.driver);
+        }
+
+        if (discrepancy > 0) {
+          // Shift Cash Shortfall: freeze all COLLECTED_BY_DRIVER orders of this shift to SHORTFALL_PENDING_REVIEW
+          for (const order of shiftOrderData.orders) {
+            if (order.codSettlementStatus === CodSettlementStatus.COLLECTED_BY_DRIVER) {
+              order.codSettlementStatus = CodSettlementStatus.SHORTFALL_PENDING_REVIEW;
+              order.settledShopCodAmount = null;
+              order.platformFeeCollected = null;
+              order.updatedAt = now;
+              ordersToSave.push(order);
+              shortfallOrderIds.push(order.id);
+            } else if (order.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW) {
+              shortfallOrderIds.push(order.id);
+            }
+          }
+          if (ordersToSave.length > 0) {
+            await manager.save(Order, ordersToSave);
+          }
+        } else {
+          for (const order of shiftOrderData.orders) {
+            if (order.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW) {
+              shortfallOrderIds.push(order.id);
+            }
+          }
+        }
+
+        const discrepancyMsg =
+          discrepancy > 0
+            ? `Thiếu ${discrepancy.toLocaleString('vi-VN')} VNĐ`
+            : `Dư ${Math.abs(discrepancy).toLocaleString('vi-VN')} VNĐ`;
+
+        return {
+          success: true,
+          reconciled: false,
+          hasDiscrepancy: true,
+          codCollected: actualCodCollected,
+          codSubmitted: submittedAmount,
+          discrepancy,
+          reconciledOrderIds,
+          shortfallOrderIds,
+          message: `Ghi nhận chênh lệch đối soát COD (${discrepancyMsg}) — ca giữ trạng thái PENDING_SETTLEMENT chờ xử lý`,
+          shift,
+        };
+      }
+
+      // 4. Matched branch (discrepancy === 0): close shift and promote ONLY eligible full-POD orders
+      shift.reconciledBy = user.sub;
+      shift.reconciledAt = now;
+      shift.status = ShiftStatus.CLOSED;
       await manager.save(Shift, shift);
 
-      // 3. Atomically update Driver status to OFFLINE if not already
       if (
         shift.driver &&
         (shift.driver.currentShiftStatus as unknown as DriverShiftStatus) !==
@@ -287,19 +488,76 @@ export class ReportsService {
         await manager.save(Driver, shift.driver);
       }
 
-      const discrepancy = Number(shift.codCollected) - dto.submittedAmount;
-      let discrepancyMsg = '';
-      if (discrepancy > 0) {
-        discrepancyMsg = ` (Thiếu ${discrepancy.toLocaleString('vi-VN')} VNĐ)`;
-      } else if (discrepancy < 0) {
-        discrepancyMsg = ` (Dư ${Math.abs(discrepancy).toLocaleString('vi-VN')} VNĐ)`;
-      } else {
-        discrepancyMsg = ' (Khớp 100%)';
+      for (const order of shiftOrderData.orders) {
+        const expectedCollect = getExpectedDriverCollectAmount(order);
+        const podCollected = shiftOrderData.podCodByOrderId.get(order.id) ?? 0;
+
+        if (expectedCollect <= 0) {
+          continue;
+        }
+
+        const podShortfall = roundMoney(Math.max(0, expectedCollect - podCollected));
+        const hasPodShortfall =
+          podShortfall > 0 ||
+          (order.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW &&
+            roundMoney(Number(order.shortfallAmount || 0)) > 0);
+
+        if (hasPodShortfall) {
+          // POD Shortfall stays frozen in SHORTFALL_PENDING_REVIEW for Milestone 5.2 review
+          if (
+            order.codSettlementStatus !== CodSettlementStatus.SHORTFALL_PENDING_REVIEW ||
+            roundMoney(Number(order.shortfallAmount || 0)) !== podShortfall ||
+            order.settledShopCodAmount !== null ||
+            order.platformFeeCollected !== null
+          ) {
+            order.codSettlementStatus = CodSettlementStatus.SHORTFALL_PENDING_REVIEW;
+            order.shortfallAmount = podShortfall;
+            order.settledShopCodAmount = null;
+            order.platformFeeCollected = null;
+            order.updatedAt = now;
+            ordersToSave.push(order);
+          }
+          shortfallOrderIds.push(order.id);
+          continue;
+        }
+
+        // Eligible full-POD order (including orders previously frozen only by shift shortfall, now paid in full)
+        if (
+          order.codSettlementStatus === CodSettlementStatus.COLLECTED_BY_DRIVER ||
+          (order.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW &&
+            roundMoney(Number(order.shortfallAmount || 0)) === 0)
+        ) {
+          const allocation = computeFullReconciledAllocation(order);
+          order.codSettlementStatus = CodSettlementStatus.RECONCILED_AT_HUB;
+          order.shortfallAmount = 0;
+          order.settledShopCodAmount = allocation.settledShopCodAmount;
+          order.platformFeeCollected = allocation.platformFeeCollected;
+          order.updatedAt = now;
+          ordersToSave.push(order);
+          reconciledOrderIds.push(order.id);
+        }
       }
+
+      if (ordersToSave.length > 0) {
+        await manager.save(Order, ordersToSave);
+      }
+
+      const message =
+        shortfallOrderIds.length > 0
+          ? `Duyệt đối soát COD thành công (Khớp 100%) — ${shortfallOrderIds.length} đơn thu thiếu POD giữ trạng thái SHORTFALL_PENDING_REVIEW`
+          : 'Duyệt đối soát COD thành công (Khớp 100%)';
 
       return {
         success: true,
-        message: `Duyệt đối soát COD thành công${discrepancyMsg}`,
+        reconciled: true,
+        hasDiscrepancy: false,
+        hasPodShortfall: shortfallOrderIds.length > 0,
+        codCollected: actualCodCollected,
+        codSubmitted: submittedAmount,
+        discrepancy: 0,
+        reconciledOrderIds,
+        shortfallOrderIds,
+        message,
         shift,
       };
     });
@@ -494,14 +752,21 @@ export class ReportsService {
 
   /**
    * POST /reports/shifts/bulk-reconcile
-   * Duyệt đối soát COD hàng loạt cho nhiều ca cùng lúc
+   * Duyệt đối soát COD hàng loạt cho nhiều ca cùng lúc (all-or-nothing).
+   * - TUYỆT ĐỐI KHÔNG tự ghi đè codSubmitted = codCollected.
+   * - Chặn toàn bộ batch nếu có bất kỳ ca nào chênh lệch tiền nộp (codSubmitted != actualCodCollected)
+   *   hoặc có đơn hàng thu thiếu POD / SHORTFALL_PENDING_REVIEW.
+   * - Chỉ khi tất cả ca hợp lệ và khớp 100%, đóng ca và chuyển đơn đủ điều kiện sang RECONCILED_AT_HUB.
    */
   async bulkReconcileShifts(dto: BulkReconcileShiftsDto, user: JwtPayload) {
+    const sortedShiftIds = Array.from(new Set(dto.shiftIds)).sort();
+
     return this.dataSource.transaction(async (manager) => {
-      // 1. Lấy tất cả shifts với pessimistic write lock
+      // 1. Lock shifts in deterministic ORDER BY id ASC order (Canonical Lock Order: shifts -> orders)
       const shifts = await manager.find(Shift, {
-        where: { id: In(dto.shiftIds) },
+        where: { id: In(sortedShiftIds) },
         relations: ['driver'],
+        order: { id: 'ASC' },
         lock: { mode: 'pessimistic_write' },
       });
 
@@ -514,31 +779,100 @@ export class ReportsService {
       }
 
       // 2. Lọc bỏ các ca đã đối soát rồi
-      const pendingShifts = shifts.filter((s) => s.reconciledAt === null);
+      const pendingShifts = shifts.filter(
+        (s) => s.reconciledAt === null && s.status === ShiftStatus.PENDING_SETTLEMENT,
+      );
 
       if (pendingShifts.length === 0) {
         throw new BadRequestException('Tất cả ca đã được đối soát trước đó');
       }
 
-      const reconciledShiftIds: string[] = [];
+      // 3. Load & lock all delivered orders of pending shifts (ORDER BY id ASC) BEFORE any mutation
+      const pendingShiftIds = pendingShifts.map((s) => s.id);
+      const shiftOrdersMap = await this.loadShiftOrdersAndPodsWithLock(manager, pendingShiftIds);
+
+      // 4. Validate ALL pending shifts strictly — NEVER overwrite codSubmitted
+      const blockedReasons: string[] = [];
+      const ordersToReconcile: Order[] = [];
       const now = new Date();
 
-      // 3. Cập nhật từng ca chờ đối soát
+      for (const shift of pendingShifts) {
+        const shiftOrderData = shiftOrdersMap.get(shift.id)!;
+        const actualCodCollected = shiftOrderData.hasLinkedPods
+          ? shiftOrderData.podCodTotal
+          : roundMoney(Number(shift.codCollected || 0));
+        const submittedAmount = roundMoney(Number(shift.codSubmitted || 0));
+        const discrepancy = roundMoney(actualCodCollected - submittedAmount);
+
+        if (discrepancy !== 0) {
+          const diffLabel =
+            discrepancy > 0
+              ? `thiếu ${discrepancy.toLocaleString('vi-VN')} VNĐ`
+              : `dư ${Math.abs(discrepancy).toLocaleString('vi-VN')} VNĐ`;
+          blockedReasons.push(
+            `Ca ${shift.id} có chênh lệch COD (${diffLabel}: thực thu ${actualCodCollected.toLocaleString('vi-VN')} VNĐ, thực nộp ${submittedAmount.toLocaleString('vi-VN')} VNĐ)`,
+          );
+          continue;
+        }
+
+        let podShortfallCount = 0;
+        for (const order of shiftOrderData.orders) {
+          const expectedCollect = getExpectedDriverCollectAmount(order);
+          const podCollected = shiftOrderData.podCodByOrderId.get(order.id) ?? 0;
+          const hasPodShortfall =
+            order.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW ||
+            (expectedCollect > 0 && podCollected < expectedCollect);
+
+          if (hasPodShortfall) {
+            podShortfallCount++;
+          } else if (
+            expectedCollect > 0 &&
+            order.codSettlementStatus === CodSettlementStatus.COLLECTED_BY_DRIVER
+          ) {
+            ordersToReconcile.push(order);
+          }
+        }
+
+        if (podShortfallCount > 0) {
+          blockedReasons.push(
+            `Ca ${shift.id} có ${podShortfallCount} đơn hàng thu thiếu COD (SHORTFALL_PENDING_REVIEW)`,
+          );
+        }
+      }
+
+      if (blockedReasons.length > 0) {
+        throw new BadRequestException(
+          `Không thể duyệt đối soát hàng loạt vì có ca chênh lệch COD hoặc đơn thu thiếu: ${blockedReasons.join('; ')}`,
+        );
+      }
+
+      // 5. All pending shifts are verified 100% matched and free of shortfall — commit atomically
+      const reconciledShiftIds: string[] = [];
       for (const shift of pendingShifts) {
         shift.status = ShiftStatus.CLOSED;
-        // Nếu chưa có codSubmitted thì mặc định = codCollected (khớp 100%)
-        if (!shift.codSubmitted || Number(shift.codSubmitted) === 0) {
-          shift.codSubmitted = Number(shift.codCollected);
-        }
         shift.reconciledBy = user.sub;
         shift.reconciledAt = now;
         reconciledShiftIds.push(shift.id);
       }
 
-      // 4. Bulk save shifts
       await manager.save(Shift, pendingShifts);
 
-      // 5. Cập nhật trạng thái tài xế sang OFFLINE
+      const reconciledOrderIds: string[] = [];
+      for (const order of ordersToReconcile) {
+        const allocation = computeFullReconciledAllocation(order);
+        order.codSettlementStatus = CodSettlementStatus.RECONCILED_AT_HUB;
+        order.shortfallAmount = 0;
+        order.settledShopCodAmount = allocation.settledShopCodAmount;
+        order.platformFeeCollected = allocation.platformFeeCollected;
+        order.updatedAt = now;
+        reconciledOrderIds.push(order.id);
+      }
+
+      if (ordersToReconcile.length > 0) {
+        await manager.save(Order, ordersToReconcile);
+      }
+
+      // 6. Cập nhật trạng thái tài xế sang OFFLINE
       const driverIds = pendingShifts
         .filter(
           (s) =>
@@ -563,6 +897,8 @@ export class ReportsService {
         success: true,
         reconciledCount: reconciledShiftIds.length,
         reconciledShiftIds,
+        reconciledOrdersCount: reconciledOrderIds.length,
+        reconciledOrderIds,
         skippedCount,
         message: `Đã duyệt ${reconciledShiftIds.length} ca${skippedCount > 0 ? `, bỏ qua ${skippedCount} ca đã đối soát` : ''}`,
       };

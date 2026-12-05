@@ -3,7 +3,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { ReportsService } from './reports.service';
-import { Order, OrderStatus } from '../entities/order.entity';
+import { CodSettlementStatus, FeePayer, Order, OrderStatus } from '../entities/order.entity';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { UserRole } from '../entities/user.entity';
@@ -62,6 +62,7 @@ describe('ReportsService', () => {
     findOne: jest.fn(),
     find: jest.fn(),
     save: jest.fn(),
+    query: jest.fn().mockResolvedValue([]),
     createQueryBuilder: jest.fn(() => mockQueryBuilder),
   };
 
@@ -80,6 +81,7 @@ describe('ReportsService', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    mockEntityManager.query.mockResolvedValue([]);
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         ReportsService,
@@ -240,30 +242,136 @@ describe('ReportsService', () => {
       expect(mockEntityManager.save).toHaveBeenCalledTimes(2); // shift and driver
     });
 
-    it('should calculate discrepancies accurately for deficit (Thiếu)', async () => {
+    it('should NOT close shift or reconcile orders on deficit (Thiếu), preserving actual codSubmitted and freezing orders', async () => {
       const shift = {
         id: 'shift-1',
         status: ShiftStatus.PENDING_SETTLEMENT,
         codCollected: 600000,
+        codSubmitted: 0,
         reconciledAt: null,
+        reconciledBy: null,
       };
+      const order1 = {
+        id: 'order-1',
+        status: OrderStatus.DELIVERED,
+        codAmount: 600000,
+        deliveryFee: 25000,
+        insuranceFee: 0,
+        feePayer: FeePayer.SENDER,
+        driverCollectAmount: 600000,
+        codSettlementStatus: CodSettlementStatus.COLLECTED_BY_DRIVER,
+        shortfallAmount: 0,
+        settledShopCodAmount: null,
+        platformFeeCollected: null,
+      } as Order;
+
       mockEntityManager.findOne.mockResolvedValue(shift);
+      mockEntityManager.query.mockResolvedValueOnce([
+        { shift_id: 'shift-1', order_id: 'order-1', pod_cod_collected: 600000 },
+      ]);
+      mockEntityManager.find.mockResolvedValueOnce([order1]);
 
       const res = await service.reconcileShift('shift-1', mockDto, mockUser);
+      expect(res.reconciled).toBe(false);
+      expect(res.hasDiscrepancy).toBe(true);
+      expect(res.discrepancy).toBe(100000);
       expect(res.message).toContain('Thiếu 100.000 VNĐ');
+      // Shift must NOT close cleanly and must preserve actual submittedAmount
+      expect(shift.codSubmitted).toBe(500000);
+      expect(shift.status).toBe(ShiftStatus.PENDING_SETTLEMENT);
+      expect(shift.reconciledAt).toBeNull();
+      expect(shift.reconciledBy).toBeNull();
+      // Order must NOT be marked RECONCILED_AT_HUB; frozen to SHORTFALL_PENDING_REVIEW
+      expect(order1.codSettlementStatus).toBe(CodSettlementStatus.SHORTFALL_PENDING_REVIEW);
+      expect(order1.settledShopCodAmount).toBeNull();
+      expect(order1.platformFeeCollected).toBeNull();
+      expect(res.reconciledOrderIds).toEqual([]);
+      expect(res.shortfallOrderIds).toEqual(['order-1']);
     });
 
-    it('should calculate discrepancies accurately for surplus (Dư)', async () => {
+    it('should NOT close shift or reconcile orders on surplus (Dư) and preserve actual codSubmitted', async () => {
       const shift = {
         id: 'shift-1',
         status: ShiftStatus.PENDING_SETTLEMENT,
         codCollected: 400000,
+        codSubmitted: 0,
         reconciledAt: null,
+        reconciledBy: null,
       };
       mockEntityManager.findOne.mockResolvedValue(shift);
 
       const res = await service.reconcileShift('shift-1', mockDto, mockUser);
+      expect(res.reconciled).toBe(false);
+      expect(res.hasDiscrepancy).toBe(true);
+      expect(res.discrepancy).toBe(-100000);
       expect(res.message).toContain('Dư 100.000 VNĐ');
+      expect(shift.codSubmitted).toBe(500000);
+      expect(shift.status).toBe(ShiftStatus.PENDING_SETTLEMENT);
+      expect(shift.reconciledAt).toBeNull();
+    });
+
+    it('should promote full-POD orders to RECONCILED_AT_HUB and keep POD-shortfall orders in SHORTFALL_PENDING_REVIEW when shift cash matches POD total', async () => {
+      const shift = {
+        id: 'shift-1',
+        status: ShiftStatus.PENDING_SETTLEMENT,
+        codCollected: 630000,
+        codSubmitted: 630000,
+        reconciledAt: null,
+        reconciledBy: null,
+        driver: { currentShiftStatus: DriverShiftStatus.OFFLINE },
+      } as unknown as Shift;
+
+      const fullReceiverOrder = {
+        id: 'order-1',
+        status: OrderStatus.DELIVERED,
+        codAmount: 300000,
+        deliveryFee: 25000,
+        insuranceFee: 5000,
+        feePayer: FeePayer.RECEIVER,
+        driverCollectAmount: 330000,
+        codSettlementStatus: CodSettlementStatus.COLLECTED_BY_DRIVER,
+        shortfallAmount: 0,
+        settledShopCodAmount: null,
+        platformFeeCollected: null,
+      } as Order;
+
+      const podShortfallOrder = {
+        id: 'order-2',
+        status: OrderStatus.DELIVERED,
+        codAmount: 300000,
+        deliveryFee: 25000,
+        insuranceFee: 5000,
+        feePayer: FeePayer.RECEIVER,
+        driverCollectAmount: 330000,
+        codSettlementStatus: CodSettlementStatus.SHORTFALL_PENDING_REVIEW,
+        shortfallAmount: 30000,
+        settledShopCodAmount: null,
+        platformFeeCollected: null,
+      } as Order;
+
+      mockEntityManager.findOne.mockResolvedValue(shift);
+      mockEntityManager.query.mockResolvedValueOnce([
+        { shift_id: 'shift-1', order_id: 'order-1', pod_cod_collected: 330000 },
+        { shift_id: 'shift-1', order_id: 'order-2', pod_cod_collected: 300000 },
+      ]);
+      mockEntityManager.find.mockResolvedValueOnce([fullReceiverOrder, podShortfallOrder]);
+
+      const res = await service.reconcileShift('shift-1', { submittedAmount: 630000 }, mockUser);
+
+      expect(res.reconciled).toBe(true);
+      expect(res.hasDiscrepancy).toBe(false);
+      expect(shift.status).toBe(ShiftStatus.CLOSED);
+      expect(fullReceiverOrder.codSettlementStatus).toBe(CodSettlementStatus.RECONCILED_AT_HUB);
+      expect(fullReceiverOrder.settledShopCodAmount).toBe(300000);
+      expect(fullReceiverOrder.platformFeeCollected).toBe(30000);
+      // POD shortfall order stays frozen
+      expect(podShortfallOrder.codSettlementStatus).toBe(
+        CodSettlementStatus.SHORTFALL_PENDING_REVIEW,
+      );
+      expect(podShortfallOrder.settledShopCodAmount).toBeNull();
+      expect(podShortfallOrder.platformFeeCollected).toBeNull();
+      expect(res.reconciledOrderIds).toEqual(['order-1']);
+      expect(res.shortfallOrderIds).toEqual(['order-2']);
     });
   });
 
@@ -405,7 +513,7 @@ describe('ReportsService', () => {
       );
     });
 
-    it('should reconcile multiple pending shifts and set drivers OFFLINE', async () => {
+    it('should block bulk reconciliation when any shift has codSubmitted != codCollected and NEVER overwrite codSubmitted', async () => {
       const shift1 = {
         id: 'shift-1',
         status: ShiftStatus.PENDING_SETTLEMENT,
@@ -425,7 +533,112 @@ describe('ReportsService', () => {
         driver: { userId: 'driver-2', currentShiftStatus: DriverShiftStatus.ONLINE_READY },
       } as unknown as Shift;
 
-      mockEntityManager.find.mockResolvedValue([shift1, shift2]);
+      mockEntityManager.find.mockResolvedValueOnce([shift1, shift2]);
+
+      await expect(
+        service.bulkReconcileShifts({ shiftIds: ['shift-1', 'shift-2'] }, mockUser),
+      ).rejects.toThrow(BadRequestException);
+
+      // Zero partial mutation & codSubmitted must NEVER be overwritten
+      expect(shift1.codSubmitted).toBe(0);
+      expect(shift1.status).toBe(ShiftStatus.PENDING_SETTLEMENT);
+      expect(shift2.status).toBe(ShiftStatus.PENDING_SETTLEMENT);
+      expect(mockEntityManager.save).not.toHaveBeenCalled();
+    });
+
+    it('should block bulk reconciliation when any shift contains a POD shortfall order', async () => {
+      const shift1 = {
+        id: 'shift-1',
+        status: ShiftStatus.PENDING_SETTLEMENT,
+        codCollected: 300000,
+        codSubmitted: 300000,
+        reconciledAt: null,
+        reconciledBy: null,
+        driver: { userId: 'driver-1', currentShiftStatus: DriverShiftStatus.OFFLINE },
+      } as unknown as Shift;
+
+      const shortfallOrder = {
+        id: 'order-sf-1',
+        status: OrderStatus.DELIVERED,
+        codAmount: 300000,
+        deliveryFee: 30000,
+        insuranceFee: 0,
+        feePayer: FeePayer.RECEIVER,
+        driverCollectAmount: 330000,
+        codSettlementStatus: CodSettlementStatus.SHORTFALL_PENDING_REVIEW,
+        shortfallAmount: 30000,
+      } as Order;
+
+      mockEntityManager.find
+        .mockResolvedValueOnce([shift1])
+        .mockResolvedValueOnce([shortfallOrder]);
+      mockEntityManager.query.mockResolvedValueOnce([
+        { shift_id: 'shift-1', order_id: 'order-sf-1', pod_cod_collected: 300000 },
+      ]);
+
+      await expect(
+        service.bulkReconcileShifts({ shiftIds: ['shift-1'] }, mockUser),
+      ).rejects.toThrow(BadRequestException);
+
+      expect(shift1.status).toBe(ShiftStatus.PENDING_SETTLEMENT);
+      expect(mockEntityManager.save).not.toHaveBeenCalled();
+    });
+
+    it('should reconcile multiple matched pending shifts with zero shortfall and promote eligible orders to RECONCILED_AT_HUB', async () => {
+      const shift1 = {
+        id: 'shift-1',
+        status: ShiftStatus.PENDING_SETTLEMENT,
+        codCollected: 330000,
+        codSubmitted: 330000,
+        reconciledAt: null,
+        reconciledBy: null,
+        driver: { userId: 'driver-1', currentShiftStatus: DriverShiftStatus.ONLINE_READY },
+      } as unknown as Shift;
+      const shift2 = {
+        id: 'shift-2',
+        status: ShiftStatus.PENDING_SETTLEMENT,
+        codCollected: 200000,
+        codSubmitted: 200000,
+        reconciledAt: null,
+        reconciledBy: null,
+        driver: { userId: 'driver-2', currentShiftStatus: DriverShiftStatus.ONLINE_READY },
+      } as unknown as Shift;
+
+      const order1 = {
+        id: 'order-1',
+        status: OrderStatus.DELIVERED,
+        codAmount: 300000,
+        deliveryFee: 25000,
+        insuranceFee: 5000,
+        feePayer: FeePayer.RECEIVER,
+        driverCollectAmount: 330000,
+        codSettlementStatus: CodSettlementStatus.COLLECTED_BY_DRIVER,
+        shortfallAmount: 0,
+        settledShopCodAmount: null,
+        platformFeeCollected: null,
+      } as Order;
+
+      const order2 = {
+        id: 'order-2',
+        status: OrderStatus.DELIVERED,
+        codAmount: 200000,
+        deliveryFee: 20000,
+        insuranceFee: 0,
+        feePayer: FeePayer.SENDER,
+        driverCollectAmount: 200000,
+        codSettlementStatus: CodSettlementStatus.COLLECTED_BY_DRIVER,
+        shortfallAmount: 0,
+        settledShopCodAmount: null,
+        platformFeeCollected: null,
+      } as Order;
+
+      mockEntityManager.find
+        .mockResolvedValueOnce([shift1, shift2])
+        .mockResolvedValueOnce([order1, order2]);
+      mockEntityManager.query.mockResolvedValueOnce([
+        { shift_id: 'shift-1', order_id: 'order-1', pod_cod_collected: 330000 },
+        { shift_id: 'shift-2', order_id: 'order-2', pod_cod_collected: 200000 },
+      ]);
       mockEntityManager.save.mockResolvedValue([shift1, shift2]);
 
       const result = await service.bulkReconcileShifts(
@@ -435,10 +648,19 @@ describe('ReportsService', () => {
 
       expect(result.success).toBe(true);
       expect(result.reconciledCount).toBe(2);
+      expect(result.reconciledOrdersCount).toBe(2);
       expect(shift1.status).toBe(ShiftStatus.CLOSED);
-      expect(shift1.codSubmitted).toBe(1000000); // Defaults to codCollected
+      expect(shift1.codSubmitted).toBe(330000);
+      expect(shift2.status).toBe(ShiftStatus.CLOSED);
+      expect(shift2.codSubmitted).toBe(200000);
       expect(shift1.reconciledBy).toBe('admin-uuid');
       expect(shift1.reconciledAt).not.toBeNull();
+      expect(order1.codSettlementStatus).toBe(CodSettlementStatus.RECONCILED_AT_HUB);
+      expect(order1.settledShopCodAmount).toBe(300000);
+      expect(order1.platformFeeCollected).toBe(30000);
+      expect(order2.codSettlementStatus).toBe(CodSettlementStatus.RECONCILED_AT_HUB);
+      expect(order2.settledShopCodAmount).toBe(200000);
+      expect(order2.platformFeeCollected).toBe(0);
       expect(mockEntityManager.createQueryBuilder).toHaveBeenCalled();
     });
   });
