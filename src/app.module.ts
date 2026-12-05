@@ -30,6 +30,7 @@ import { CustomerOrdersModule } from './customer-orders/customer-orders.module';
 import { PublicTrackingModule } from './public-tracking/public-tracking.module';
 import { PickupsModule } from './pickups/pickups.module';
 import { HubModule } from './hub/hub.module';
+import { SettlementsModule } from './settlements/settlements.module';
 
 @Module({
   imports: [
@@ -106,6 +107,7 @@ import { HubModule } from './hub/hub.module';
     PublicTrackingModule,
     PickupsModule,
     HubModule,
+    SettlementsModule,
   ],
   controllers: [AppController],
   providers: [
