@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { CircuitBreaker } from '../../common/resilience/circuit-breaker';
+import { CircuitBreaker, CircuitState } from '../../common/resilience/circuit-breaker';
 import {
   CostMatrix,
   GeoPoint,
@@ -35,6 +35,14 @@ async function fetchWithTimeout(url: string, timeoutMs = OSRM_TIMEOUT_MS): Promi
     throw err;
   }
 }
+
+export type OsrmRouteDistanceResult =
+  | { status: 'OK'; distanceKm: number; durationMin: number }
+  | { status: 'NO_ROUTE'; osrmCode: string }
+  | {
+      status: 'UNAVAILABLE';
+      reason: 'OSRM_TIMEOUT' | 'OSRM_HTTP_ERROR' | 'OSRM_CIRCUIT_OPEN';
+    };
 
 /**
  * OSRM Distance Matrix Strategy (backed by OSRM Table & Route APIs + CircuitBreaker).
@@ -161,6 +169,72 @@ export class OsrmDistanceStrategy implements IDistanceMatrixStrategy {
         throw new Error('OSRM Route API returned invalid or non-OK response');
       },
       () => null,
+    );
+  }
+
+  /**
+   * Pairwise driving route distance with explicit status discrimination for PricingService.
+   * - Distinguishes domain NoRoute/NoSegment (must be rejected, never silently fallen back)
+   *   from transport/timeout/circuit-open unavailability (explicitly logged fallback).
+   */
+  async fetchRouteDistanceWithStatus(
+    from: GeoPoint,
+    to: GeoPoint,
+    timeoutMs = OSRM_TIMEOUT_MS,
+  ): Promise<OsrmRouteDistanceResult> {
+    if (osrmCircuitBreaker.getState() === CircuitState.OPEN) {
+      return { status: 'UNAVAILABLE', reason: 'OSRM_CIRCUIT_OPEN' };
+    }
+
+    const coordStr = `${from.lng},${from.lat};${to.lng},${to.lat}`;
+    const url = `${OSRM_BASE}/route/v1/driving/${coordStr}?overview=false`;
+
+    let lastFailureReason: 'OSRM_TIMEOUT' | 'OSRM_HTTP_ERROR' = 'OSRM_HTTP_ERROR';
+
+    return osrmCircuitBreaker.execute<OsrmRouteDistanceResult>(
+      async () => {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const res = await fetchWithTimeout(url, timeoutMs);
+            const data = (await res.json().catch(() => ({}))) as {
+              code?: string;
+              routes?: { distance: number; duration: number }[];
+            };
+
+            if (res.ok && data.code === 'Ok' && data.routes && data.routes.length > 0) {
+              const route = data.routes[0];
+              return {
+                status: 'OK',
+                distanceKm: Math.round((route.distance / 1000) * 100) / 100,
+                durationMin: Math.round((route.duration / 60) * 100) / 100,
+              };
+            }
+
+            if (
+              data.code === 'NoRoute' ||
+              data.code === 'NoSegment' ||
+              data.code === 'InvalidQuery'
+            ) {
+              return { status: 'NO_ROUTE', osrmCode: data.code };
+            }
+
+            lastFailureReason = 'OSRM_HTTP_ERROR';
+            if (attempt === 1) {
+              await new Promise((r) => setTimeout(r, 300));
+            }
+          } catch (err: unknown) {
+            const isAbort = err instanceof Error && err.name === 'AbortError';
+            lastFailureReason = isAbort ? 'OSRM_TIMEOUT' : 'OSRM_HTTP_ERROR';
+            if (attempt === 1) {
+              await new Promise((r) => setTimeout(r, 300));
+            } else {
+              throw err;
+            }
+          }
+        }
+        throw new Error(`OSRM Route API unavailable (${lastFailureReason})`);
+      },
+      () => ({ status: 'UNAVAILABLE', reason: lastFailureReason }),
     );
   }
 }
