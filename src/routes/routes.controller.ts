@@ -29,6 +29,7 @@ import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
  * POST /routes/confirm requires DISPATCHER or ADMIN role.
  */
 @Controller('routes')
+@Roles(UserRole.ADMIN, UserRole.DISPATCHER, UserRole.DRIVER)
 export class RoutesController {
   private readonly logger = new Logger(RoutesController.name);
 

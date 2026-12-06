@@ -417,7 +417,7 @@ export class RoutesService {
 
     const stops = await this.stopRepo.find({
       where: { routeId: route.id },
-      relations: ['order'],
+      relations: ['order', 'order.customer'],
       order: { sequenceNo: 'ASC' },
     });
 
@@ -486,6 +486,10 @@ export class RoutesService {
                 lng: Number(s.order.longitude),
                 weightKg: Number(s.order.weightKg),
                 volumeM3: Number(s.order.volumeM3),
+                itemName: s.order.itemName ?? null,
+                customer: s.order.customer
+                  ? { fullName: s.order.customer.fullName }
+                  : null,
                 codAmount: Number(s.order.codAmount),
                 deliveryFee: Number(s.order.deliveryFee ?? 0),
                 insuranceFee: Number(s.order.insuranceFee ?? 0),
@@ -517,7 +521,7 @@ export class RoutesService {
     const [stops, driverUser, driver, depot] = await Promise.all([
       this.stopRepo.find({
         where: { routeId: id },
-        relations: ['order'],
+        relations: ['order', 'order.customer'],
         order: { sequenceNo: 'ASC' },
       }),
       this.userRepo.findOne({ where: { id: route.driverId } }),
@@ -603,6 +607,10 @@ export class RoutesService {
                 longitude: Number(s.order.longitude),
                 weightKg: Number(s.order.weightKg),
                 volumeM3: Number(s.order.volumeM3),
+                itemName: s.order.itemName ?? null,
+                customer: s.order.customer
+                  ? { fullName: s.order.customer.fullName }
+                  : null,
                 codAmount: Number(s.order.codAmount),
                 deliveryFee: Number(s.order.deliveryFee ?? 0),
                 insuranceFee: Number(s.order.insuranceFee ?? 0),

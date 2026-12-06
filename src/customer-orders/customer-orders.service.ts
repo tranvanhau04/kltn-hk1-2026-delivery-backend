@@ -1,10 +1,14 @@
 import {
   BadRequestException,
   ConflictException,
+  Inject,
   Injectable,
   NotFoundException,
+  Optional,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Brackets, DataSource, IsNull, Repository } from 'typeorm';
 import * as crypto from 'crypto';
@@ -57,6 +61,7 @@ export interface CustomerOrderResponse {
   codSettlementStatus: CodSettlementStatus;
   pricingRuleId: string | null;
   pricingSnapshot: OrderPricingSnapshot | null;
+  returnReason: string | null;
   notes: string | null;
   createdAt: Date;
   updatedAt: Date;
@@ -102,7 +107,16 @@ export class CustomerOrdersService {
     private readonly geocodingService: GeocodingService,
     private readonly s3Service: S3Service,
     private readonly dataSource: DataSource,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
+
+  private async invalidateDashboardCache(): Promise<void> {
+    if (this.cacheManager) {
+      await this.cacheManager.del('dashboard_stats').catch(() => undefined);
+    }
+  }
 
   private normalizePhone(raw: string): string {
     const cleaned = raw.replace(/[\s.-]/g, '').trim();
@@ -157,6 +171,7 @@ export class CustomerOrdersService {
       codSettlementStatus: order.codSettlementStatus,
       pricingRuleId: order.pricingRuleId ?? null,
       pricingSnapshot: order.pricingSnapshot ?? null,
+      returnReason: order.returnReason ?? null,
       notes: order.notes ?? null,
       createdAt: order.createdAt,
       updatedAt: order.updatedAt,
@@ -395,6 +410,7 @@ export class CustomerOrdersService {
       return persisted;
     });
 
+    await this.invalidateDashboardCache();
     return this.toResponse(savedOrder);
   }
 
@@ -527,6 +543,7 @@ export class CustomerOrdersService {
       return persisted;
     });
 
+    await this.invalidateDashboardCache();
     return this.toResponse(saved);
   }
 
@@ -568,6 +585,7 @@ export class CustomerOrdersService {
       return persisted;
     });
 
+    await this.invalidateDashboardCache();
     return this.toResponse(saved);
   }
 }

@@ -1,4 +1,12 @@
-import { Injectable, BadRequestException, NotFoundException, Optional } from '@nestjs/common';
+import {
+  Injectable,
+  BadRequestException,
+  NotFoundException,
+  Inject,
+  Optional,
+} from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, In, EntityManager } from 'typeorm';
 import { CodSettlementStatus, FeePayer, Order, OrderStatus } from '../entities/order.entity';
@@ -31,8 +39,17 @@ export class ReportsService {
     private readonly dataSource: DataSource,
     private readonly s3Service: S3Service,
     @Optional() exporterFactory?: ReportExporterFactory,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {
     this.exporterFactory = exporterFactory ?? new ReportExporterFactory();
+  }
+
+  private async invalidateDashboardCache(): Promise<void> {
+    if (this.cacheManager) {
+      await this.cacheManager.del('dashboard_stats').catch(() => undefined);
+    }
   }
 
   private getDateRange(period: 'week' | 'month' | 'custom', startDate?: string, endDate?: string) {
@@ -55,19 +72,50 @@ export class ReportsService {
   }
 
   async getDashboardStats() {
+    // Last-mile delivery statuses exclude pre-Hub first-mile orders & cancelled orders
+    const lastMileStatuses = [
+      OrderStatus.NEW,
+      OrderStatus.ASSIGNED,
+      OrderStatus.IN_TRANSIT,
+      OrderStatus.DELIVERED,
+      OrderStatus.FAILED,
+      OrderStatus.RESCHEDULED,
+      OrderStatus.RETURNING,
+      OrderStatus.RETURNED,
+    ];
+    const failedLikeStatuses = [OrderStatus.FAILED, OrderStatus.RETURNING, OrderStatus.RETURNED];
+    const excludedCodStatuses = [
+      OrderStatus.CANCELLED,
+      OrderStatus.FAILED,
+      OrderStatus.RETURNING,
+      OrderStatus.RETURNED,
+    ];
+
     // Run 3 lightweight parallel SQL aggregations instead of 5 sequential round-trips + full-table RAM scan
     const [orderKpiRow, activeDrivers, dayAggRows] = await Promise.all([
       this.orderRepo
         .createQueryBuilder('o')
         .select('COUNT(o.id)', 'totalOrders')
         .addSelect(
+          `COALESCE(SUM(CASE WHEN o.status IN (:...lastMileStatuses) THEN 1 ELSE 0 END), 0)`,
+          'lastMileOrders',
+        )
+        .addSelect(
           `COALESCE(SUM(CASE WHEN o.status = :deliveredStatus THEN 1 ELSE 0 END), 0)`,
           'deliveredCount',
         )
-        .addSelect('COALESCE(SUM(o.codAmount), 0)', 'totalCOD')
-        .setParameter('deliveredStatus', OrderStatus.DELIVERED)
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN o.status NOT IN (:...excludedCodStatuses) THEN o.codAmount ELSE 0 END), 0)`,
+          'totalCOD',
+        )
+        .setParameters({
+          lastMileStatuses,
+          deliveredStatus: OrderStatus.DELIVERED,
+          excludedCodStatuses,
+        })
         .getRawOne<{
           totalOrders?: string | number;
+          lastMileOrders?: string | number;
           deliveredCount?: string | number;
           totalCOD?: string | number;
         }>(),
@@ -84,12 +132,12 @@ export class ReportsService {
           'delivered',
         )
         .addSelect(
-          `COALESCE(SUM(CASE WHEN o.status = :failedStatus THEN 1 ELSE 0 END), 0)`,
+          `COALESCE(SUM(CASE WHEN o.status IN (:...failedLikeStatuses) THEN 1 ELSE 0 END), 0)`,
           'failed',
         )
         .setParameters({
           deliveredStatus: OrderStatus.DELIVERED,
-          failedStatus: OrderStatus.FAILED,
+          failedLikeStatuses,
         })
         .groupBy('DAYOFWEEK(o.created_at)')
         .getRawMany<{
@@ -103,8 +151,12 @@ export class ReportsService {
     const totalOrders = Number(orderKpiRow?.totalOrders) || 0;
     const deliveredCount = Number(orderKpiRow?.deliveredCount) || 0;
     const totalCOD = Number(orderKpiRow?.totalCOD) || 0;
+    const rateDenominator =
+      orderKpiRow?.lastMileOrders !== undefined && orderKpiRow?.lastMileOrders !== null
+        ? Number(orderKpiRow.lastMileOrders) || 0
+        : totalOrders;
     const successRate =
-      totalOrders > 0 ? Number(((deliveredCount / totalOrders) * 100).toFixed(1)) : 0;
+      rateDenominator > 0 ? Number(((deliveredCount / rateDenominator) * 100).toFixed(1)) : 0;
 
     // MySQL DAYOFWEEK returns 1 = Sunday ('CN'), 2 = Monday ('T2'), ..., 7 = Saturday ('T7')
     const daysOfWeek = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
@@ -146,24 +198,38 @@ export class ReportsService {
 
   async getKpis(period: 'week' | 'month' | 'custom', startDate?: string, endDate?: string) {
     const { start, end } = this.getDateRange(period, startDate, endDate);
+    const lastMileStatuses = [
+      OrderStatus.NEW,
+      OrderStatus.ASSIGNED,
+      OrderStatus.IN_TRANSIT,
+      OrderStatus.DELIVERED,
+      OrderStatus.FAILED,
+      OrderStatus.RESCHEDULED,
+      OrderStatus.RETURNING,
+      OrderStatus.RETURNED,
+    ];
+    const failedLikeStatuses = [OrderStatus.FAILED, OrderStatus.RETURNING, OrderStatus.RETURNED];
 
     // 1. Core KPI Aggregations using Native SQL
     const kpiRow = await this.orderRepo
       .createQueryBuilder('o')
       .select([
         'COUNT(o.id) AS totalOrders',
+        `SUM(CASE WHEN o.status IN (:...lastMileStatuses) THEN 1 ELSE 0 END) AS lastMileOrders`,
         `SUM(CASE WHEN o.status = :deliveredStatus THEN 1 ELSE 0 END) AS successOrders`,
-        `SUM(CASE WHEN o.status = :failedStatus THEN 1 ELSE 0 END) AS failedOrders`,
+        `SUM(CASE WHEN o.status IN (:...failedLikeStatuses) THEN 1 ELSE 0 END) AS failedOrders`,
         `COALESCE(SUM(CASE WHEN o.status = :deliveredStatus THEN o.cod_amount ELSE 0 END), 0) AS totalCodCollected`,
       ])
       .where('o.created_at >= :start AND o.created_at <= :end', {
         start,
         end,
+        lastMileStatuses,
         deliveredStatus: OrderStatus.DELIVERED,
-        failedStatus: OrderStatus.FAILED,
+        failedLikeStatuses,
       })
       .getRawOne<{
         totalOrders?: string | number;
+        lastMileOrders?: string | number;
         successOrders?: string | number;
         failedOrders?: string | number;
         totalCodCollected?: string | number;
@@ -172,8 +238,12 @@ export class ReportsService {
     const totalOrders = Number(kpiRow?.totalOrders || 0);
     const successOrders = Number(kpiRow?.successOrders || 0);
     const failedOrders = Number(kpiRow?.failedOrders || 0);
+    const rateDenominator =
+      kpiRow?.lastMileOrders !== undefined && kpiRow?.lastMileOrders !== null
+        ? Number(kpiRow.lastMileOrders || 0)
+        : totalOrders;
     const successRate =
-      totalOrders > 0 ? Number(((successOrders / totalOrders) * 100).toFixed(1)) : 0;
+      rateDenominator > 0 ? Number(((successOrders / rateDenominator) * 100).toFixed(1)) : 0;
     const totalCodCollected = Number(kpiRow?.totalCodCollected || 0);
 
     // 2. Weekly Order Trends using Native SQL Aggregation
@@ -542,6 +612,8 @@ export class ReportsService {
       if (ordersToSave.length > 0) {
         await manager.save(Order, ordersToSave);
       }
+
+      await this.invalidateDashboardCache();
 
       const message =
         shortfallOrderIds.length > 0
@@ -932,6 +1004,8 @@ export class ReportsService {
           .execute();
       }
 
+      await this.invalidateDashboardCache();
+
       const skippedCount = shifts.length - pendingShifts.length;
 
       return {
@@ -1210,12 +1284,20 @@ export class ReportsService {
     }>();
 
     const STATUS_MAP: Record<string, string> = {
-      NEW: 'Chờ phân công',
+      CREATED: 'Mới tạo',
+      CONFIRMED: 'Đã xác nhận',
+      PICKUP_ASSIGNED: 'Chờ lấy hàng',
+      PICKING_UP: 'Đang lấy hàng',
+      PICKED_UP: 'Đã lấy hàng',
+      AT_HUB: 'Đã nhập Hub',
+      NEW: 'Sẵn sàng giao',
       ASSIGNED: 'Đã phân công',
       IN_TRANSIT: 'Đang giao hàng',
       DELIVERED: 'Giao thành công',
       FAILED: 'Giao thất bại',
       RESCHEDULED: 'Hẹn giao lại',
+      RETURNING: 'Đang hoàn hàng',
+      RETURNED: 'Đã hoàn hàng',
       CANCELLED: 'Đã hủy',
     };
 
@@ -1223,7 +1305,10 @@ export class ReportsService {
       const rawItem = raw[index];
       const driverName = rawItem?.driverName || rawItem?.driver_user_full_name || 'Chưa phân công';
       const weight = Number(o.weightKg || 1);
-      const deliveryFee = Math.round(20000 + Math.max(0, weight - 1) * 5000);
+      const deliveryFee =
+        o.deliveryFee !== undefined && o.deliveryFee !== null && Number(o.deliveryFee) >= 0
+          ? Number(o.deliveryFee)
+          : Math.round(20000 + Math.max(0, weight - 1) * 5000);
 
       const row = sheet.addRow([
         o.code || o.id,

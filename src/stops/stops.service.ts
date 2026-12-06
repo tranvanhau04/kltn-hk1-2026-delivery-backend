@@ -2,10 +2,14 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, Repository } from 'typeorm';
 import * as fs from 'fs';
@@ -56,7 +60,17 @@ export class StopsService {
     private readonly historyRepo: Repository<OrderStatusHistory>,
 
     private readonly s3Service: S3Service,
+
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
+
+  private async invalidateDashboardCache(): Promise<void> {
+    if (this.cacheManager) {
+      await this.cacheManager.del('dashboard_stats').catch(() => undefined);
+    }
+  }
 
   // ─────────────────────────────────────────────────────────────────────────────
   // Helper: Safely delete uploaded file from filesystem
@@ -404,6 +418,7 @@ export class StopsService {
       }
 
       await queryRunner.commitTransaction();
+      await this.invalidateDashboardCache();
 
       // Sinh Presigned URL tạm thời để client xem lại ngay
       const presignedUrl = await this.s3Service.getPresignedUrl(photoKey);
@@ -602,6 +617,7 @@ export class StopsService {
       }
 
       await queryRunner.commitTransaction();
+      await this.invalidateDashboardCache();
 
       const presignedUrl = photoKey ? await this.s3Service.getPresignedUrl(photoKey) : null;
 
@@ -636,7 +652,7 @@ export class StopsService {
   async getStopDetail(stopId: string, user?: JwtPayload) {
     const stop = await this.stopRepo.findOne({
       where: { id: stopId },
-      relations: ['order'],
+      relations: ['order', 'order.customer'],
     });
 
     if (!stop) {
@@ -692,6 +708,10 @@ export class StopsService {
               longitude: Number(stop.order.longitude),
               weightKg: Number(stop.order.weightKg),
               volumeM3: Number(stop.order.volumeM3),
+              itemName: stop.order.itemName ?? null,
+              customer: stop.order.customer
+                ? { fullName: stop.order.customer.fullName }
+                : null,
               codAmount: Number(stop.order.codAmount),
               deliveryFee: Number(stop.order.deliveryFee ?? 0),
               insuranceFee: Number(stop.order.insuranceFee ?? 0),

@@ -126,16 +126,35 @@ export class AiAnalystService {
       });
     }
 
-    // Status breakdown cho requestedPeriod
+    // Status breakdown cho requestedPeriod (đủ 15 trạng thái GHTK + last-mile)
     const statusBreakdown: Record<string, number> = {
+      CREATED: 0,
+      CONFIRMED: 0,
+      PICKUP_ASSIGNED: 0,
+      PICKING_UP: 0,
+      PICKED_UP: 0,
+      AT_HUB: 0,
       NEW: 0,
       ASSIGNED: 0,
       IN_TRANSIT: 0,
       DELIVERED: 0,
       FAILED: 0,
       RESCHEDULED: 0,
+      RETURNING: 0,
+      RETURNED: 0,
       CANCELLED: 0,
     };
+
+    const lastMileStatusSet = new Set<OrderStatus>([
+      OrderStatus.NEW,
+      OrderStatus.ASSIGNED,
+      OrderStatus.IN_TRANSIT,
+      OrderStatus.DELIVERED,
+      OrderStatus.FAILED,
+      OrderStatus.RESCHEDULED,
+      OrderStatus.RETURNING,
+      OrderStatus.RETURNED,
+    ]);
 
     let reqGrossRevenue = 0;
     let reqPlatformRevenue = 0;
@@ -143,11 +162,15 @@ export class AiAnalystService {
     let reqCodCollected = 0;
     let reqDelivered = 0;
     let reqFailed = 0;
+    let reqLastMileTotal = 0;
 
     periodOrders.forEach((o) => {
       const s = o.status as string;
       if (statusBreakdown[s] !== undefined) {
         statusBreakdown[s] += 1;
+      }
+      if (lastMileStatusSet.has(o.status)) {
+        reqLastMileTotal += 1;
       }
       if (o.status === OrderStatus.DELIVERED) {
         reqDelivered += 1;
@@ -157,19 +180,24 @@ export class AiAnalystService {
         reqPlatformRevenue += split.platformRevenue;
         reqDriverPayout += split.driverIncome;
         reqCodCollected += Number(o.codAmount || 0);
-      } else if (o.status === OrderStatus.FAILED) {
+      } else if (
+        o.status === OrderStatus.FAILED ||
+        o.status === OrderStatus.RETURNING ||
+        o.status === OrderStatus.RETURNED
+      ) {
         reqFailed += 1;
       }
     });
 
     const reqSuccessRate =
-      periodOrders.length > 0 ? Number(((reqDelivered / periodOrders.length) * 100).toFixed(1)) : 0;
+      reqLastMileTotal > 0 ? Number(((reqDelivered / reqLastMileTotal) * 100).toFixed(1)) : 0;
 
     const requestedPeriod = {
       label: timeRange.label,
       startDate: timeRange.startDate ? timeRange.startDate.toISOString() : null,
       endDate: timeRange.endDate ? timeRange.endDate.toISOString() : null,
       totalOrders: periodOrders.length,
+      lastMileOrders: reqLastMileTotal,
       statusBreakdown,
       deliveredOrders: reqDelivered,
       failedOrders: reqFailed,
@@ -183,12 +211,16 @@ export class AiAnalystService {
     // 2. Thống kê toàn thời gian (All-Time Stats)
     let allDelivered = 0;
     let allFailed = 0;
+    let allLastMileTotal = 0;
     let allGrossRevenue = 0;
     let allPlatformRevenue = 0;
     let allDriverPayout = 0;
     let allCodCollected = 0;
 
     allOrders.forEach((o) => {
+      if (lastMileStatusSet.has(o.status)) {
+        allLastMileTotal += 1;
+      }
       if (o.status === OrderStatus.DELIVERED) {
         allDelivered += 1;
         const gross = this.computeGrossFee(o);
@@ -197,7 +229,11 @@ export class AiAnalystService {
         allPlatformRevenue += split.platformRevenue;
         allDriverPayout += split.driverIncome;
         allCodCollected += Number(o.codAmount || 0);
-      } else if (o.status === OrderStatus.FAILED) {
+      } else if (
+        o.status === OrderStatus.FAILED ||
+        o.status === OrderStatus.RETURNING ||
+        o.status === OrderStatus.RETURNED
+      ) {
         allFailed += 1;
       }
     });
@@ -205,10 +241,11 @@ export class AiAnalystService {
     const allTimeStats = {
       label: `Toàn thời gian hệ thống (${allOrders.length} đơn)`,
       totalOrders: allOrders.length,
+      lastMileOrders: allLastMileTotal,
       deliveredOrders: allDelivered,
       failedOrders: allFailed,
       successRate:
-        allOrders.length > 0 ? Number(((allDelivered / allOrders.length) * 100).toFixed(1)) : 0,
+        allLastMileTotal > 0 ? Number(((allDelivered / allLastMileTotal) * 100).toFixed(1)) : 0,
       totalGrossRevenue: allGrossRevenue,
       totalPlatformRevenue: allPlatformRevenue,
       totalDriverPayout: allDriverPayout,
@@ -379,7 +416,12 @@ export class AiAnalystService {
 
     // 6. Top 10 Khách hàng
     const targetCustomerOrders = periodOrders.length > 0 ? periodOrders : allOrders;
-    const nonCancelled = targetCustomerOrders.filter((o) => o.status !== OrderStatus.CANCELLED);
+    const nonCancelled = targetCustomerOrders.filter(
+      (o) =>
+        o.status !== OrderStatus.CANCELLED &&
+        o.status !== OrderStatus.RETURNED &&
+        o.status !== OrderStatus.RETURNING,
+    );
     const customerMap = new Map<
       string,
       {
@@ -501,11 +543,27 @@ export class AiAnalystService {
     }
 
     const totalOrders = allOrders.length;
+    const lastMileStatuses = new Set<OrderStatus>([
+      OrderStatus.NEW,
+      OrderStatus.ASSIGNED,
+      OrderStatus.IN_TRANSIT,
+      OrderStatus.DELIVERED,
+      OrderStatus.FAILED,
+      OrderStatus.RESCHEDULED,
+      OrderStatus.RETURNING,
+      OrderStatus.RETURNED,
+    ]);
+    const lastMileTotal = allOrders.filter((o) => lastMileStatuses.has(o.status)).length;
     const deliveredOrders = allOrders.filter((o) => o.status === OrderStatus.DELIVERED);
-    const failedOrders = allOrders.filter((o) => o.status === OrderStatus.FAILED).length;
+    const failedOrders = allOrders.filter(
+      (o) =>
+        o.status === OrderStatus.FAILED ||
+        o.status === OrderStatus.RETURNING ||
+        o.status === OrderStatus.RETURNED,
+    ).length;
     const successOrders = deliveredOrders.length;
     const successRate =
-      totalOrders > 0 ? Number(((successOrders / totalOrders) * 100).toFixed(1)) : 0;
+      lastMileTotal > 0 ? Number(((successOrders / lastMileTotal) * 100).toFixed(1)) : 0;
 
     let totalGrossRevenue = 0;
     let totalPlatformRevenue = 0;
@@ -606,7 +664,12 @@ export class AiAnalystService {
       .sort((a, b) => b.totalGrossRevenue - a.totalGrossRevenue)
       .slice(0, 10);
 
-    const nonCancelled = allOrders.filter((o) => o.status !== OrderStatus.CANCELLED);
+    const nonCancelled = allOrders.filter(
+      (o) =>
+        o.status !== OrderStatus.CANCELLED &&
+        o.status !== OrderStatus.RETURNED &&
+        o.status !== OrderStatus.RETURNING,
+    );
     const customerMap = new Map<
       string,
       {

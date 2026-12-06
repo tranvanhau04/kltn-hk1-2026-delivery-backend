@@ -16,6 +16,8 @@ import { UpdateCoordinatesDto } from './dto/update-coordinates.dto';
 import { QueryOrderDto } from './dto/query-order.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { UpdateOrderDto } from './dto/update-order.dto';
+import { StartReturnDto } from './dto/start-return.dto';
+import { CompleteReturnDto } from './dto/complete-return.dto';
 import { Order, OrderStatus } from '../entities/order.entity';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -23,6 +25,7 @@ import { UserRole } from '../entities/user.entity';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 
 @Controller('orders')
+@Roles(UserRole.ADMIN, UserRole.DISPATCHER)
 export class OrdersController {
   constructor(private readonly ordersService: OrdersService) {}
 
@@ -119,6 +122,34 @@ export class OrdersController {
     @Body('driverId') driverId?: string,
   ): Promise<Order> {
     return this.ordersService.updateStatus(id, status, note, driverId);
+  }
+
+  /**
+   * POST /api/orders/:id/return/start
+   * Transitions a FAILED order into RETURNING with a mandatory returnReason.
+   */
+  @Post(':id/return/start')
+  @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
+  startReturn(
+    @Param('id') id: string,
+    @Body() dto: StartReturnDto,
+    @CurrentUser() user: JwtPayload,
+  ): Promise<Order> {
+    return this.ordersService.startReturn(id, dto, user);
+  }
+
+  /**
+   * POST /api/orders/:id/return/complete
+   * Transitions a RETURNING order into RETURNED and sets codSettlementStatus = RETURN_FEE_PENDING.
+   */
+  @Post(':id/return/complete')
+  @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
+  completeReturn(
+    @Param('id') id: string,
+    @Body() dto: CompleteReturnDto,
+    @CurrentUser() user: JwtPayload,
+  ): Promise<Order> {
+    return this.ordersService.completeReturn(id, dto, user);
   }
 
   /**

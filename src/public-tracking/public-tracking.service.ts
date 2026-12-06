@@ -19,6 +19,7 @@ export interface PublicTrackingResponse {
   pickupMethod: PickupMethod;
   itemName: string | null;
   weightKg: number;
+  returnReason: string | null;
   sender: {
     name: string | null;
     area: string | null;
@@ -170,6 +171,8 @@ export class PublicTrackingService {
     });
 
     const currentMeta = this.getStatusMeta(order.status);
+    const isReturnState =
+      order.status === OrderStatus.RETURNING || order.status === OrderStatus.RETURNED;
 
     return {
       code: order.code,
@@ -179,6 +182,7 @@ export class PublicTrackingService {
       pickupMethod: order.pickupMethod,
       itemName: order.itemName ?? null,
       weightKg: Number(order.weightKg),
+      returnReason: isReturnState ? (order.returnReason ?? null) : null,
       sender: {
         name: this.maskName(order.senderName),
         area: this.extractPublicArea(order.pickupAddress),

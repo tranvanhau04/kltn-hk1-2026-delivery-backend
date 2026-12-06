@@ -7,12 +7,22 @@ import { Depot } from '../entities/depot.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Stop } from '../entities/stop.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
+import { PickupTask } from '../entities/pickup-task.entity';
+import { CodPayoutItem } from '../entities/cod-payout-item.entity';
 import { GeocodingService } from '../geocoding/geocoding.service';
 import { TrackingModule } from '../tracking/tracking.module';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([Order, Depot, OrderStatusHistory, Stop, ProofOfDelivery]),
+    TypeOrmModule.forFeature([
+      Order,
+      Depot,
+      OrderStatusHistory,
+      Stop,
+      ProofOfDelivery,
+      PickupTask,
+      CodPayoutItem,
+    ]),
     TrackingModule,
   ],
   controllers: [OrdersController],

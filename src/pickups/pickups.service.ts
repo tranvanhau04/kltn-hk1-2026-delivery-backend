@@ -2,17 +2,21 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Brackets, DataSource, In, Repository } from 'typeorm';
 import { v4 as uuidv4 } from 'uuid';
 import { Order, OrderStatus, PickupMethod } from '../entities/order.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { PickupTask, PickupTaskStatus } from '../entities/pickup-task.entity';
-import { Driver } from '../entities/driver.entity';
+import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { Depot } from '../entities/depot.entity';
 import { User, UserStatus } from '../entities/user.entity';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
@@ -60,7 +64,16 @@ export class PickupsService {
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
     private readonly s3Service: S3Service,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
+
+  private async invalidateDashboardCache(): Promise<void> {
+    if (this.cacheManager) {
+      await this.cacheManager.del('dashboard_stats').catch(() => undefined);
+    }
+  }
 
   private isDuplicateEntryError(err: unknown): boolean {
     if (!err || typeof err !== 'object') return false;
@@ -516,6 +529,7 @@ export class PickupsService {
       );
 
       await queryRunner.commitTransaction();
+      await this.invalidateDashboardCache();
 
       return {
         success: true,
@@ -604,6 +618,11 @@ export class PickupsService {
           `Tài xế ${driverUser.fullName} hiện không hoạt động (${driverUser.status})`,
         );
       }
+      if (driver.currentShiftStatus === String(DriverShiftStatus.BUSY)) {
+        throw new ConflictException(
+          `Tài xế ${driverUser.fullName} đang bận giao tuyến (BUSY), không thể phân công thêm nhiệm vụ lấy hàng`,
+        );
+      }
 
       const resolvedHubId =
         dto.targetHubId?.trim() || order.pickupDepotId || driver.depotId || order.depotId;
@@ -667,6 +686,7 @@ export class PickupsService {
       );
 
       await queryRunner.commitTransaction();
+      await this.invalidateDashboardCache();
 
       const fullTask = await this.pickupTaskRepo.findOne({
         where: { id: task.id },
@@ -749,6 +769,7 @@ export class PickupsService {
       );
 
       await queryRunner.commitTransaction();
+      await this.invalidateDashboardCache();
 
       return {
         success: true,
@@ -908,6 +929,7 @@ export class PickupsService {
       );
 
       await queryRunner.commitTransaction();
+      await this.invalidateDashboardCache();
 
       return this.findDriverPickupOne(task.id, driverUserId);
     } catch (err) {
@@ -1002,6 +1024,7 @@ export class PickupsService {
       );
 
       await queryRunner.commitTransaction();
+      await this.invalidateDashboardCache();
 
       return this.findDriverPickupOne(task.id, driverUserId);
     } catch (err) {
@@ -1084,6 +1107,7 @@ export class PickupsService {
       );
 
       await queryRunner.commitTransaction();
+      await this.invalidateDashboardCache();
 
       return this.findDriverPickupOne(task.id, driverUserId);
     } catch (err) {
@@ -1166,6 +1190,7 @@ export class PickupsService {
       );
 
       await queryRunner.commitTransaction();
+      await this.invalidateDashboardCache();
 
       return this.findDriverPickupOne(task.id, driverUserId);
     } catch (err) {

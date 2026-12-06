@@ -2,9 +2,13 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
+  Inject,
   Optional,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, Brackets } from 'typeorm';
 import * as xlsx from 'xlsx';
@@ -21,15 +25,33 @@ import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Stop } from '../entities/stop.entity';
 import { Route } from '../entities/route.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
+import { PickupTask } from '../entities/pickup-task.entity';
+import { CodPayoutItem } from '../entities/cod-payout-item.entity';
 import { GeocodingService } from '../geocoding/geocoding.service';
 import { TrackingGateway } from '../tracking/tracking.gateway';
 import { UpdateCoordinatesDto } from './dto/update-coordinates.dto';
 import { QueryOrderDto } from './dto/query-order.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { UpdateOrderDto } from './dto/update-order.dto';
+import { StartReturnDto } from './dto/start-return.dto';
+import { CompleteReturnDto } from './dto/complete-return.dto';
 import { UserRole } from '../entities/user.entity';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { S3Service } from '../s3/s3.service';
+import {
+  computeDriverCollectAmount,
+  deriveInitialCodSettlementStatus,
+} from '../common/utils/cod-accounting.util';
+
+const LOCKED_COD_SETTLEMENT_STATUSES = new Set<CodSettlementStatus>([
+  CodSettlementStatus.COLLECTED_BY_DRIVER,
+  CodSettlementStatus.SHORTFALL_PENDING_REVIEW,
+  CodSettlementStatus.RECONCILED_AT_HUB,
+  CodSettlementStatus.RETURN_FEE_PENDING,
+  CodSettlementStatus.PAYOUT_PROCESSING,
+  CodSettlementStatus.PAID_TO_SENDER,
+  CodSettlementStatus.SETTLED_BY_OFFSET,
+]);
 
 /** Default Hub coordinates (IUH campus, Gò Vấp) used as geocoding fallback */
 const DEFAULT_DEPOT_LAT = 10.8468;
@@ -65,7 +87,59 @@ export class OrdersService {
     private readonly s3Service: S3Service,
     @Optional()
     private readonly trackingGateway?: TrackingGateway,
+    @Optional()
+    @InjectRepository(PickupTask)
+    private readonly pickupTaskRepo?: Repository<PickupTask>,
+    @Optional()
+    @InjectRepository(CodPayoutItem)
+    private readonly payoutItemRepo?: Repository<CodPayoutItem>,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
+
+  private async invalidateDashboardCache(): Promise<void> {
+    if (this.cacheManager) {
+      await this.cacheManager.del('dashboard_stats').catch(() => undefined);
+    }
+  }
+
+  private async assertNoActiveOperationalLocks(
+    order: Order,
+    options?: { checkLockedCodSettlement?: boolean },
+  ): Promise<void> {
+    if (this.pickupTaskRepo && typeof this.pickupTaskRepo.findOne === 'function') {
+      const activePickup = await this.pickupTaskRepo.findOne({
+        where: { activeOrderId: order.id },
+      });
+      if (activePickup) {
+        throw new ConflictException(
+          `Đơn hàng ${order.code} đang có nhiệm vụ lấy hàng hoạt động (${activePickup.status}). Vui lòng thao tác qua luồng Lấy hàng / Hub thay vì sửa trực tiếp.`,
+        );
+      }
+    }
+
+    if (this.payoutItemRepo && typeof this.payoutItemRepo.findOne === 'function') {
+      const activePayoutItem = await this.payoutItemRepo.findOne({
+        where: { activeOrderId: order.id },
+      });
+      if (activePayoutItem) {
+        throw new ConflictException(
+          `Đơn hàng ${order.code} đã nằm trong phiên đối soát chi trả COD đang hoạt động. Không thể sửa hoặc đổi trạng thái.`,
+        );
+      }
+    }
+
+    if (
+      options?.checkLockedCodSettlement &&
+      order.codSettlementStatus &&
+      LOCKED_COD_SETTLEMENT_STATUSES.has(order.codSettlementStatus)
+    ) {
+      throw new ConflictException(
+        `Không thể chỉnh sửa tiền COD/phí của đơn hàng ${order.code} vì đã ở trạng thái đối soát ${order.codSettlementStatus}.`,
+      );
+    }
+  }
 
   /** Returns all orders based on query filters */
   async findAll(query: QueryOrderDto): Promise<{ data: OrderWithDriver[]; total: number }> {
@@ -270,6 +344,8 @@ export class OrdersService {
       await manager.save(OrderStatusHistory, history);
     });
 
+    await this.invalidateDashboardCache();
+
     return order;
   }
 
@@ -296,14 +372,25 @@ export class OrdersService {
 
   /**
    * Updates general order details (receiver, address, COD, weight, notes).
-   * Forbidden if the order is already DELIVERED or CANCELLED.
+   * Forbidden if the order is already DELIVERED, CANCELLED, RETURNING, RETURNED,
+   * or locked by an active pickup task / COD payout.
    */
   async update(id: string, dto: UpdateOrderDto): Promise<Order> {
     const order = await this.findById(id);
 
-    if (order.status === OrderStatus.DELIVERED || (order.status as string) === 'CANCELLED') {
+    if (
+      order.status === OrderStatus.DELIVERED ||
+      order.status === OrderStatus.CANCELLED ||
+      order.status === OrderStatus.RETURNING ||
+      order.status === OrderStatus.RETURNED
+    ) {
       throw new BadRequestException(`Không thể chỉnh sửa đơn hàng ở trạng thái ${order.status}.`);
     }
+
+    const isCodOrFeeChange = dto.codAmount !== undefined || dto.deliveryFee !== undefined;
+    await this.assertNoActiveOperationalLocks(order, {
+      checkLockedCodSettlement: isCodOrFeeChange,
+    });
 
     if (dto.receiverName !== undefined) order.receiverName = dto.receiverName;
     if (dto.receiverPhone !== undefined) order.receiverPhone = dto.receiverPhone;
@@ -314,13 +401,9 @@ export class OrdersService {
     if (dto.volumeM3 !== undefined) order.volumeM3 = dto.volumeM3;
     if (dto.codAmount !== undefined) order.codAmount = dto.codAmount;
     if (dto.deliveryFee !== undefined) order.deliveryFee = dto.deliveryFee;
-    if (dto.codAmount !== undefined || dto.deliveryFee !== undefined) {
-      order.driverCollectAmount =
-        order.feePayer === FeePayer.RECEIVER
-          ? Number(order.codAmount ?? 0) +
-            Number(order.deliveryFee ?? 0) +
-            Number(order.insuranceFee ?? 0)
-          : Number(order.codAmount ?? 0);
+    if (isCodOrFeeChange) {
+      order.driverCollectAmount = computeDriverCollectAmount(order);
+      order.codSettlementStatus = deriveInitialCodSettlementStatus(order.driverCollectAmount);
     }
     if (dto.senderName !== undefined) order.senderName = dto.senderName;
     if (dto.senderPhone !== undefined) order.senderPhone = dto.senderPhone;
@@ -329,7 +412,9 @@ export class OrdersService {
     if (dto.depotId !== undefined) order.depotId = dto.depotId;
 
     order.updatedAt = new Date();
-    return this.orderRepo.save(order);
+    const saved = await this.orderRepo.save(order);
+    await this.invalidateDashboardCache();
+    return saved;
   }
 
   /**
@@ -350,9 +435,21 @@ export class OrdersService {
     }
 
     // Guard invalid order state transitions
-    if (order.status === OrderStatus.DELIVERED || order.status === OrderStatus.CANCELLED) {
+    if (
+      order.status === OrderStatus.DELIVERED ||
+      order.status === OrderStatus.CANCELLED ||
+      order.status === OrderStatus.RETURNED
+    ) {
       throw new BadRequestException(
         `Không thể thay đổi trạng thái của đơn hàng đã ở trạng thái kết thúc (${order.status}).`,
+      );
+    }
+
+    await this.assertNoActiveOperationalLocks(order, { checkLockedCodSettlement: true });
+
+    if (status === OrderStatus.RETURNING || status === OrderStatus.RETURNED) {
+      throw new BadRequestException(
+        'Vui lòng sử dụng luồng hoàn hàng chuyên biệt (/orders/:id/return/start và /orders/:id/return/complete) để ghi nhận lý do hoàn và hạch toán phí hoàn hàng.',
       );
     }
 
@@ -375,6 +472,8 @@ export class OrdersService {
       await manager.save(Order, order);
       await manager.save(OrderStatusHistory, history);
     });
+
+    await this.invalidateDashboardCache();
 
     if (status === OrderStatus.ASSIGNED && this.trackingGateway) {
       let targetDriverId = driverId;
@@ -409,11 +508,156 @@ export class OrdersService {
   }
 
   /**
+   * POST /orders/:id/return/start
+   * Dedicated return-flow transition: FAILED -> RETURNING (records returnReason + history).
+   */
+  async startReturn(id: string, dto: StartReturnDto, user?: JwtPayload): Promise<Order> {
+    const cleanReason = dto.returnReason?.trim();
+    if (!cleanReason) {
+      throw new BadRequestException('Vui lòng nhập lý do hoàn hàng (returnReason).');
+    }
+
+    const savedOrder = await this.dataSource.transaction(async (manager) => {
+      const order = await manager.findOne(Order, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!order) {
+        throw new NotFoundException(`Order with ID "${id}" not found`);
+      }
+
+      if (order.status !== OrderStatus.FAILED) {
+        throw new ConflictException(
+          `Chỉ có thể bắt đầu hoàn hàng khi đơn đang ở trạng thái FAILED (hiện tại: ${order.status}).`,
+        );
+      }
+
+      const activePickup = await manager.findOne(PickupTask, {
+        where: { activeOrderId: order.id },
+      });
+      if (activePickup) {
+        throw new ConflictException(
+          `Đơn hàng ${order.code} đang có nhiệm vụ lấy hàng hoạt động (${activePickup.status}).`,
+        );
+      }
+
+      const activePayout = await manager.findOne(CodPayoutItem, {
+        where: { activeOrderId: order.id },
+      });
+      if (activePayout) {
+        throw new ConflictException(
+          `Đơn hàng ${order.code} đang gắn với phiên chi trả COD hoạt động.`,
+        );
+      }
+
+      const now = new Date();
+      order.status = OrderStatus.RETURNING;
+      order.returnReason = cleanReason;
+      order.codSettlementStatus = CodSettlementStatus.NONE;
+      if (user?.sub) {
+        order.dispatcherId = user.sub;
+      }
+      order.updatedAt = now;
+
+      await manager.save(Order, order);
+
+      const history = new OrderStatusHistory();
+      history.id = crypto.randomUUID();
+      history.orderId = order.id;
+      history.status = OrderStatus.RETURNING;
+      history.note = `Bắt đầu hoàn hàng về Shop. Lý do: ${cleanReason}`;
+      history.createdAt = now;
+      await manager.save(OrderStatusHistory, history);
+
+      return order;
+    });
+
+    await this.invalidateDashboardCache();
+    return savedOrder;
+  }
+
+  /**
+   * POST /orders/:id/return/complete
+   * Dedicated return-flow transition: RETURNING -> RETURNED.
+   * Atomically sets codSettlementStatus = RETURN_FEE_PENDING (for Shop orders) so CodPayoutsService
+   * includes the return-fee deduction in the next settlement batch.
+   */
+  async completeReturn(id: string, dto: CompleteReturnDto, user?: JwtPayload): Promise<Order> {
+    const savedOrder = await this.dataSource.transaction(async (manager) => {
+      const order = await manager.findOne(Order, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!order) {
+        throw new NotFoundException(`Order with ID "${id}" not found`);
+      }
+
+      if (order.status !== OrderStatus.RETURNING) {
+        throw new ConflictException(
+          `Chỉ có thể xác nhận hoàn hàng khi đơn đang ở trạng thái RETURNING (hiện tại: ${order.status}).`,
+        );
+      }
+
+      const activePayout = await manager.findOne(CodPayoutItem, {
+        where: { activeOrderId: order.id },
+      });
+      if (activePayout) {
+        throw new ConflictException(
+          `Đơn hàng ${order.code} đang gắn với phiên chi trả COD hoạt động.`,
+        );
+      }
+
+      const now = new Date();
+      order.status = OrderStatus.RETURNED;
+      order.codSettlementStatus = CodSettlementStatus.RETURN_FEE_PENDING;
+      order.settledShopCodAmount = 0;
+      order.platformFeeCollected = 0;
+      if (user?.sub) {
+        order.dispatcherId = user.sub;
+      }
+      order.updatedAt = now;
+
+      await manager.save(Order, order);
+
+      const extraNote = dto.note?.trim();
+      const reasonPart = order.returnReason ? ` (Lý do: ${order.returnReason})` : '';
+      const history = new OrderStatusHistory();
+      history.id = crypto.randomUUID();
+      history.orderId = order.id;
+      history.status = OrderStatus.RETURNED;
+      history.note = extraNote
+        ? `Đã hoàn hàng thành công về Shop${reasonPart}. Ghi chú: ${extraNote}`
+        : `Đã hoàn hàng thành công về Shop${reasonPart}`;
+      history.createdAt = now;
+      await manager.save(OrderStatusHistory, history);
+
+      return order;
+    });
+
+    await this.invalidateDashboardCache();
+    return savedOrder;
+  }
+
+  /**
    * Assigns an order directly to a driver, updates status to ASSIGNED,
    * and notifies the driver in real-time via WebSocket.
    */
   async assignDriver(orderId: string, driverId: string, note?: string): Promise<Order> {
     const order = await this.findById(orderId);
+
+    if (
+      order.status === OrderStatus.DELIVERED ||
+      order.status === OrderStatus.CANCELLED ||
+      order.status === OrderStatus.RETURNING ||
+      order.status === OrderStatus.RETURNED
+    ) {
+      throw new ConflictException(
+        `Không thể phân công tài xế cho đơn hàng ở trạng thái ${order.status}.`,
+      );
+    }
+
+    await this.assertNoActiveOperationalLocks(order, { checkLockedCodSettlement: true });
+
     order.status = OrderStatus.ASSIGNED;
     order.updatedAt = new Date();
 
@@ -427,6 +671,8 @@ export class OrdersService {
       await manager.save(Order, order);
       await manager.save(OrderStatusHistory, history);
     });
+
+    await this.invalidateDashboardCache();
 
     if (this.trackingGateway) {
       this.trackingGateway.notifyDriverNewAssignment(driverId, {
@@ -589,6 +835,7 @@ export class OrdersService {
         await manager.insert(Order, orders);
         await manager.insert(OrderStatusHistory, histories);
       });
+      await this.invalidateDashboardCache();
     }
 
     return {

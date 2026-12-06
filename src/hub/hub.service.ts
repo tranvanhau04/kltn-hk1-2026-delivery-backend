@@ -1,9 +1,13 @@
 import {
   BadRequestException,
   ConflictException,
+  Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Brackets, DataSource, In, Repository } from 'typeorm';
 import { v4 as uuidv4 } from 'uuid';
@@ -21,6 +25,58 @@ import { SortReadyDto } from './dto/sort-ready.dto';
 export type HubLookupActionHint =
   'READY_FOR_INBOUND' | 'READY_FOR_SORT' | 'NOT_HANDED_OVER' | 'ALREADY_SORTED' | 'NOT_ELIGIBLE';
 
+type Position = [number, number];
+
+function isPointInRing(lng: number, lat: number, ring: Position[]): boolean {
+  if (!Array.isArray(ring) || ring.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = Number(ring[i]?.[0]);
+    const yi = Number(ring[i]?.[1]);
+    const xj = Number(ring[j]?.[0]);
+    const yj = Number(ring[j]?.[1]);
+    if (!Number.isFinite(xi) || !Number.isFinite(yi) || !Number.isFinite(xj) || !Number.isFinite(yj)) {
+      continue;
+    }
+    const intersects = yi > lat !== yj > lat && lng < ((xj - xi) * (lat - yi)) / (yj - yi) + xi;
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+function isPointInPolygonCoords(lng: number, lat: number, rings: Position[][]): boolean {
+  if (!Array.isArray(rings) || rings.length === 0) return false;
+  if (!isPointInRing(lng, lat, rings[0])) return false;
+  // Exclude points inside polygon holes
+  for (let i = 1; i < rings.length; i++) {
+    if (isPointInRing(lng, lat, rings[i])) return false;
+  }
+  return true;
+}
+
+function isPointInGeoJson(lng: number, lat: number, rawGeoJson: string | null | undefined): boolean {
+  if (!rawGeoJson) return false;
+  try {
+    const parsed = JSON.parse(rawGeoJson) as {
+      type?: string;
+      geometry?: { type?: string; coordinates?: unknown };
+      coordinates?: unknown;
+    };
+    const geom = parsed.type === 'Feature' && parsed.geometry ? parsed.geometry : parsed;
+    if (geom.type === 'Polygon' && Array.isArray(geom.coordinates)) {
+      return isPointInPolygonCoords(lng, lat, geom.coordinates as Position[][]);
+    }
+    if (geom.type === 'MultiPolygon' && Array.isArray(geom.coordinates)) {
+      return (geom.coordinates as Position[][][]).some((poly) =>
+        isPointInPolygonCoords(lng, lat, poly),
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 @Injectable()
 export class HubService {
   constructor(
@@ -37,7 +93,16 @@ export class HubService {
     private readonly zoneRepo: Repository<Zone>,
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
+
+  private async invalidateDashboardCache(): Promise<void> {
+    if (this.cacheManager) {
+      await this.cacheManager.del('dashboard_stats').catch(() => undefined);
+    }
+  }
 
   private async loadUserMap(userIds: string[]): Promise<Map<string, User>> {
     const unique = Array.from(new Set(userIds.filter(Boolean)));
@@ -476,6 +541,7 @@ export class HubService {
       );
 
       await queryRunner.commitTransaction();
+      await this.invalidateDashboardCache();
 
       return {
         success: true,
@@ -530,6 +596,33 @@ export class HubService {
         );
       }
 
+      // Ensure order has valid coordinates & weight for VRP optimization before entering NEW pool
+      if (order.latitude !== undefined || order.longitude !== undefined) {
+        const lat = Number(order.latitude);
+        const lng = Number(order.longitude);
+        if (
+          order.latitude === null ||
+          order.longitude === null ||
+          !Number.isFinite(lat) ||
+          !Number.isFinite(lng) ||
+          (lat === 0 && lng === 0) ||
+          Math.abs(lat) > 90 ||
+          Math.abs(lng) > 180
+        ) {
+          throw new BadRequestException(
+            `Đơn hàng ${order.code} thiếu tọa độ giao hàng hợp lệ (lat/lng), cần cập nhật tọa độ trước khi đẩy vào VRP`,
+          );
+        }
+      }
+      if (order.weightKg !== undefined) {
+        const w = Number(order.weightKg);
+        if (order.weightKg === null || !Number.isFinite(w) || w <= 0) {
+          throw new BadRequestException(
+            `Đơn hàng ${order.code} có khối lượng không hợp lệ (${String(order.weightKg)}), cần > 0 kg trước khi đẩy vào VRP`,
+          );
+        }
+      }
+
       const deliveryDepot = await queryRunner.manager.findOne(Depot, {
         where: { id: dto.deliveryDepotId },
       });
@@ -558,6 +651,23 @@ export class HubService {
         if (!resolvedZone) {
           throw new NotFoundException(`Không tìm thấy khu vực (Zone) với id=${dto.zoneId}`);
         }
+      } else if (
+        order.latitude !== undefined &&
+        order.longitude !== undefined &&
+        order.latitude !== null &&
+        order.longitude !== null
+      ) {
+        // Auto-detect Zone from GeoJSON polygon containment so order matches VRP zone filters
+        const lat = Number(order.latitude);
+        const lng = Number(order.longitude);
+        const allZones =
+          typeof queryRunner.manager.find === 'function'
+            ? await queryRunner.manager.find(Zone)
+            : typeof this.zoneRepo?.find === 'function'
+              ? await this.zoneRepo.find()
+              : [];
+        resolvedZone =
+          allZones.find((z) => isPointInGeoJson(lng, lat, z.boundaryGeoJson)) ?? null;
       }
 
       const now = new Date();
@@ -585,6 +695,7 @@ export class HubService {
       );
 
       await queryRunner.commitTransaction();
+      await this.invalidateDashboardCache();
 
       return {
         success: true,

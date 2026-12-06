@@ -1,11 +1,15 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository, DataSource } from 'typeorm';
 import { v4 as uuidv4 } from 'uuid';
@@ -17,6 +21,7 @@ import { CodSettlementStatus, Order, OrderStatus } from '../entities/order.entit
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Depot } from '../entities/depot.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
+import { PickupTask, PickupTaskStatus } from '../entities/pickup-task.entity';
 import { User } from '../entities/user.entity';
 import { OpenShiftDto } from './dto/open-shift.dto';
 import { CloseShiftDto } from './dto/close-shift.dto';
@@ -54,6 +59,14 @@ export class ShiftsService {
     @Optional()
     @InjectRepository(ProofOfDelivery)
     private readonly podRepo?: Repository<ProofOfDelivery>,
+
+    @Optional()
+    @InjectRepository(PickupTask)
+    private readonly pickupTaskRepo?: Repository<PickupTask>,
+
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
 
   // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -137,6 +150,7 @@ export class ShiftsService {
     );
 
     this.logger.log(`Driver ${driver.userId} opened shift ${saved.id}`);
+    await this.cacheManager?.del('dashboard_stats').catch(() => undefined);
 
     return {
       success: true,
@@ -182,6 +196,21 @@ export class ShiftsService {
         throw new BadRequestException(
           `Ca làm việc đang ở trạng thái ${shift.status}, chỉ có thể đóng ca đang OPEN`,
         );
+      }
+
+      // 3b. Chặn đóng ca nếu tài xế đang giữ kiện hàng đã lấy chưa bàn giao về Hub (PICKED_UP)
+      if (this.pickupTaskRepo && typeof this.pickupTaskRepo.count === 'function') {
+        const heldPickupsCount = await this.pickupTaskRepo.count({
+          where: {
+            driverId: driver.userId,
+            status: PickupTaskStatus.PICKED_UP,
+          },
+        });
+        if (heldPickupsCount > 0) {
+          throw new ConflictException(
+            `Bạn đang giữ ${heldPickupsCount} kiện hàng đã lấy từ Shop chưa bàn giao về Hub (PICKED_UP). Vui lòng bàn giao về Hub trước khi kết thúc ca.`,
+          );
+        }
       }
 
       // 4. Kiểm tra stops còn pending & hoàn đơn chưa giao về kho điều phối
@@ -263,6 +292,8 @@ export class ShiftsService {
           `(collected=${codCollected}, submitted=${codSubmitted}, diff=${codDifference})`,
       );
 
+      await this.cacheManager?.del('dashboard_stats').catch(() => undefined);
+
       return {
         success: true,
         message: 'Đã đóng ca thành công. Chờ thủ quỹ đối soát.',
@@ -335,7 +366,7 @@ export class ShiftsService {
     const stops = await this.stopRepo.find({
       where: { routeId: route.id },
       order: { sequenceNo: 'ASC' },
-      relations: ['order'],
+      relations: ['order', 'order.customer'],
     });
 
     const stopIds = stops.map((s) => s.id);
@@ -410,6 +441,10 @@ export class ShiftsService {
                   longitude: Number(s.order.longitude),
                   weightKg: Number(s.order.weightKg),
                   volumeM3: Number(s.order.volumeM3),
+                  itemName: s.order.itemName ?? null,
+                  customer: s.order.customer
+                    ? { fullName: s.order.customer.fullName }
+                    : null,
                   codAmount: Number(s.order.codAmount),
                   deliveryFee: Number(s.order.deliveryFee ?? 0),
                   insuranceFee: Number(s.order.insuranceFee ?? 0),

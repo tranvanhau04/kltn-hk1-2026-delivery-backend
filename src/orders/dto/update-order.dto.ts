@@ -1,4 +1,4 @@
-import { IsString, IsNumber, IsOptional, IsUUID } from 'class-validator';
+import { IsString, IsNumber, IsOptional, IsUUID, Min } from 'class-validator';
 
 export class UpdateOrderDto {
   @IsString()
@@ -22,18 +22,22 @@ export class UpdateOrderDto {
   longitude?: number;
 
   @IsNumber()
+  @Min(0)
   @IsOptional()
   weightKg?: number;
 
   @IsNumber()
+  @Min(0)
   @IsOptional()
   volumeM3?: number;
 
   @IsNumber()
+  @Min(0)
   @IsOptional()
   codAmount?: number;
 
   @IsNumber()
+  @Min(0)
   @IsOptional()
   deliveryFee?: number;
 

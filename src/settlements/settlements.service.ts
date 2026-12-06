@@ -1,10 +1,14 @@
 import {
   BadRequestException,
   ConflictException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { DataSource } from 'typeorm';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -17,6 +21,8 @@ import {
 } from '../entities/order.entity';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
+import { UserRole } from '../entities/user.entity';
+import { CodPayoutStatus } from '../entities/cod-payout.entity';
 import { S3Service } from '../s3/s3.service';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import {
@@ -29,6 +35,7 @@ import {
 } from '../common/utils/cod-accounting.util';
 import { QueryShortfallsDto } from './dto/query-shortfalls.dto';
 import { ResolveShortfallDto } from './dto/resolve-shortfall.dto';
+import { QueryDebtsOverviewDto } from './dto/query-debts-overview.dto';
 
 interface ShortfallJoinRow {
   order_id: string;
@@ -93,7 +100,16 @@ export class SettlementsService {
   constructor(
     private readonly dataSource: DataSource,
     private readonly s3Service: S3Service,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
+
+  private async invalidateDashboardCache(): Promise<void> {
+    if (this.cacheManager) {
+      await this.cacheManager.del('dashboard_stats').catch(() => undefined);
+    }
+  }
 
   private deriveRowShortfallClassification(row: ShortfallJoinRow): {
     shortfallType: ShortfallType;
@@ -726,6 +742,8 @@ export class SettlementsService {
           `shopCod=${allocation.settledShopCodAmount}, platformFee=${allocation.platformFeeCollected}`,
       );
 
+      await this.invalidateDashboardCache();
+
       return {
         success: true,
         message: `Đã xử lý ${classified.shortfallType} bằng phương án ${dto.resolution}`,
@@ -752,5 +770,310 @@ export class SettlementsService {
         allocation,
       };
     });
+  }
+
+  /**
+   * GET /api/settlements/summary
+   * ADMIN-only authoritative SQL aggregate for /dashboard/finance (no client-side 100-item truncation).
+   */
+  async getFinanceSummary() {
+    const [payoutAggRows, debtAggRows, shopCountRows, shortfallCountRows, recentPayoutRows] =
+      await Promise.all([
+        this.dataSource.query<
+          Array<{
+            total_cod_settled: string | number | null;
+            total_shipping_fee: string | number | null;
+            total_return_fee: string | number | null;
+            total_paid_out: string | number | null;
+            pending_payout_count: string | number | null;
+            completed_payout_count: string | number | null;
+          }>
+        >(
+          `SELECT
+             COALESCE(SUM(CASE WHEN status <> ? THEN total_cod_collected ELSE 0 END), 0) AS total_cod_settled,
+             COALESCE(SUM(CASE WHEN status <> ? THEN total_shipping_fee ELSE 0 END), 0) AS total_shipping_fee,
+             COALESCE(SUM(CASE WHEN status <> ? THEN total_return_fee ELSE 0 END), 0) AS total_return_fee,
+             COALESCE(SUM(CASE WHEN status = ? THEN net_payout_amount ELSE 0 END), 0) AS total_paid_out,
+             COALESCE(SUM(CASE WHEN status IN (?, ?) THEN 1 ELSE 0 END), 0) AS pending_payout_count,
+             COALESCE(SUM(CASE WHEN status IN (?, ?, ?) THEN 1 ELSE 0 END), 0) AS completed_payout_count
+           FROM cod_payouts`,
+          [
+            CodPayoutStatus.CANCELLED,
+            CodPayoutStatus.CANCELLED,
+            CodPayoutStatus.CANCELLED,
+            CodPayoutStatus.PAID,
+            CodPayoutStatus.DRAFT,
+            CodPayoutStatus.CONFIRMED,
+            CodPayoutStatus.PAID,
+            CodPayoutStatus.SETTLED_DEBT_OFFSET,
+            CodPayoutStatus.DEBT_CARRIED_FORWARD,
+          ],
+        ),
+        this.dataSource.query<
+          Array<{
+            total_shop_debt: string | number | null;
+            shops_with_debt_count: string | number | null;
+          }>
+        >(
+          `SELECT
+             COALESCE(SUM(CASE WHEN per_shop.bal > 0 THEN per_shop.bal ELSE 0 END), 0) AS total_shop_debt,
+             COALESCE(SUM(CASE WHEN per_shop.bal > 0 THEN 1 ELSE 0 END), 0) AS shops_with_debt_count
+           FROM (
+             SELECT customer_id, COALESCE(SUM(amount), 0) AS bal
+             FROM shop_debt_ledgers
+             GROUP BY customer_id
+           ) AS per_shop`,
+        ),
+        this.dataSource.query<Array<{ cnt: string | number }>>(
+          `SELECT COUNT(*) AS cnt FROM users WHERE role = ?`,
+          [UserRole.CUSTOMER],
+        ),
+        this.dataSource.query<Array<{ cnt: string | number }>>(
+          `SELECT COUNT(*) AS cnt FROM orders WHERE cod_settlement_status = ?`,
+          [CodSettlementStatus.SHORTFALL_PENDING_REVIEW],
+        ),
+        this.dataSource.query<
+          Array<{
+            id: string;
+            code: string;
+            customer_id: string;
+            customer_name: string | null;
+            customer_phone: string | null;
+            customer_email: string | null;
+            status: CodPayoutStatus;
+            total_orders: number | string;
+            total_cod_collected: number | string;
+            total_shipping_fee: number | string;
+            total_return_fee: number | string;
+            gross_period_net: number | string;
+            previous_debt_brought_forward: number | string;
+            debt_deducted_amount: number | string;
+            new_debt_carried_forward: number | string;
+            net_payout_amount: number | string;
+            bank_name: string | null;
+            bank_account_no: string | null;
+            bank_account_holder: string | null;
+            payment_reference: string | null;
+            cancelled_reason: string | null;
+            created_by: string | null;
+            created_by_name: string | null;
+            confirmed_by: string | null;
+            confirmed_by_name: string | null;
+            confirmed_at: Date | null;
+            paid_at: Date | null;
+            created_at: Date;
+            updated_at: Date;
+          }>
+        >(
+          `SELECT
+             p.*,
+             c.full_name AS customer_name,
+             c.phone AS customer_phone,
+             c.email AS customer_email,
+             cr.full_name AS created_by_name,
+             cf.full_name AS confirmed_by_name
+           FROM cod_payouts p
+           LEFT JOIN users c ON c.id = p.customer_id
+           LEFT JOIN users cr ON cr.id = p.created_by
+           LEFT JOIN users cf ON cf.id = p.confirmed_by
+           ORDER BY p.created_at DESC
+           LIMIT 8`,
+        ),
+      ]);
+
+    const payoutAgg = payoutAggRows?.[0];
+    const debtAgg = debtAggRows?.[0];
+
+    return {
+      totalCodSettled: roundMoney(Number(payoutAgg?.total_cod_settled ?? 0)),
+      totalShippingFee: roundMoney(Number(payoutAgg?.total_shipping_fee ?? 0)),
+      totalReturnFee: roundMoney(Number(payoutAgg?.total_return_fee ?? 0)),
+      totalPaidOut: roundMoney(Number(payoutAgg?.total_paid_out ?? 0)),
+      pendingPayoutCount: Number(payoutAgg?.pending_payout_count ?? 0),
+      completedPayoutCount: Number(payoutAgg?.completed_payout_count ?? 0),
+      totalShopDebt: roundMoney(Number(debtAgg?.total_shop_debt ?? 0)),
+      shopsWithDebtCount: Number(debtAgg?.shops_with_debt_count ?? 0),
+      totalShopsCount: Number(shopCountRows?.[0]?.cnt ?? 0),
+      pendingShortfallCount: Number(shortfallCountRows?.[0]?.cnt ?? 0),
+      recentPayouts: (recentPayoutRows || []).map((r) => ({
+        id: r.id,
+        code: r.code,
+        customerId: r.customer_id,
+        customer: {
+          id: r.customer_id,
+          fullName: r.customer_name || 'Shop',
+          phone: r.customer_phone || '',
+          email: r.customer_email ?? null,
+        },
+        status: r.status,
+        totalOrders: Number(r.total_orders || 0),
+        totalCodCollected: roundMoney(Number(r.total_cod_collected || 0)),
+        totalShippingFee: roundMoney(Number(r.total_shipping_fee || 0)),
+        totalReturnFee: roundMoney(Number(r.total_return_fee || 0)),
+        grossPeriodNet: roundMoney(Number(r.gross_period_net || 0)),
+        previousDebtBroughtForward: roundMoney(Number(r.previous_debt_brought_forward || 0)),
+        debtDeductedAmount: roundMoney(Number(r.debt_deducted_amount || 0)),
+        newDebtCarriedForward: roundMoney(Number(r.new_debt_carried_forward || 0)),
+        netPayoutAmount: roundMoney(Number(r.net_payout_amount || 0)),
+        bankName: r.bank_name ?? null,
+        bankAccountNo: r.bank_account_no ?? null,
+        bankAccountHolder: r.bank_account_holder ?? null,
+        paymentReference: r.payment_reference ?? null,
+        cancelledReason: r.cancelled_reason ?? null,
+        createdBy: r.created_by ?? null,
+        createdByName: r.created_by_name ?? null,
+        confirmedBy: r.confirmed_by ?? null,
+        confirmedByName: r.confirmed_by_name ?? null,
+        confirmedAt: r.confirmed_at ?? null,
+        paidAt: r.paid_at ?? null,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      })),
+    };
+  }
+
+  /**
+   * GET /api/settlements/debts/overview
+   * ADMIN-only SQL aggregate across ALL CUSTOMER shops (eliminates N+1 and 100-shop limit).
+   */
+  async getDebtsOverview(query: QueryDebtsOverviewDto) {
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.min(200, Math.max(1, Number(query.limit) || 50));
+    const offset = (page - 1) * limit;
+    const onlyWithDebt = query.onlyWithDebt === 'true';
+    const search = query.search?.trim() || '';
+
+    const whereClauses: string[] = ['u.role = ?'];
+    const params: unknown[] = [UserRole.CUSTOMER];
+
+    if (search) {
+      const like = `%${search}%`;
+      whereClauses.push(
+        '(u.full_name LIKE ? OR u.phone LIKE ? OR COALESCE(u.email, \'\') LIKE ?)',
+      );
+      params.push(like, like, like);
+    }
+
+    if (onlyWithDebt) {
+      whereClauses.push('COALESCE(agg.current_balance, 0) > 0');
+    }
+
+    const whereSql = whereClauses.join(' AND ');
+
+    const ledgerSubquery = `
+      SELECT
+        customer_id,
+        GREATEST(0, COALESCE(SUM(amount), 0)) AS current_balance,
+        COALESCE(SUM(CASE WHEN entry_type = 'DEBT_ACCRUED' THEN amount ELSE 0 END), 0) AS total_accrued,
+        COALESCE(SUM(CASE WHEN entry_type = 'DEBT_DEDUCTED' THEN ABS(amount) ELSE 0 END), 0) AS total_deducted,
+        COALESCE(SUM(CASE WHEN entry_type = 'MANUAL_PAYMENT' THEN ABS(amount) ELSE 0 END), 0) AS total_manual_paid,
+        COUNT(*) AS entry_count
+      FROM shop_debt_ledgers
+      GROUP BY customer_id
+    `;
+
+    const [globalTotalsRows, countRows, rows] = await Promise.all([
+      this.dataSource.query<
+        Array<{
+          total_shops: string | number;
+          shops_with_debt: string | number;
+          total_balance: string | number;
+          total_accrued: string | number;
+          total_deducted: string | number;
+          total_manual_paid: string | number;
+        }>
+      >(
+        `SELECT
+           COUNT(u.id) AS total_shops,
+           COALESCE(SUM(CASE WHEN COALESCE(agg.current_balance, 0) > 0 THEN 1 ELSE 0 END), 0) AS shops_with_debt,
+           COALESCE(SUM(COALESCE(agg.current_balance, 0)), 0) AS total_balance,
+           COALESCE(SUM(COALESCE(agg.total_accrued, 0)), 0) AS total_accrued,
+           COALESCE(SUM(COALESCE(agg.total_deducted, 0)), 0) AS total_deducted,
+           COALESCE(SUM(COALESCE(agg.total_manual_paid, 0)), 0) AS total_manual_paid
+         FROM users u
+         LEFT JOIN (${ledgerSubquery}) agg ON agg.customer_id = u.id
+         WHERE u.role = ?`,
+        [UserRole.CUSTOMER],
+      ),
+      this.dataSource.query<Array<{ cnt: string | number }>>(
+        `SELECT COUNT(u.id) AS cnt
+         FROM users u
+         LEFT JOIN (${ledgerSubquery}) agg ON agg.customer_id = u.id
+         WHERE ${whereSql}`,
+        params,
+      ),
+      this.dataSource.query<
+        Array<{
+          id: string;
+          full_name: string;
+          phone: string;
+          email: string | null;
+          role: UserRole;
+          status: string;
+          current_balance: string | number;
+          total_accrued: string | number;
+          total_deducted: string | number;
+          total_manual_paid: string | number;
+          entry_count: string | number;
+        }>
+      >(
+        `SELECT
+           u.id,
+           u.full_name,
+           u.phone,
+           u.email,
+           u.role,
+           u.status,
+           COALESCE(agg.current_balance, 0) AS current_balance,
+           COALESCE(agg.total_accrued, 0) AS total_accrued,
+           COALESCE(agg.total_deducted, 0) AS total_deducted,
+           COALESCE(agg.total_manual_paid, 0) AS total_manual_paid,
+           COALESCE(agg.entry_count, 0) AS entry_count
+         FROM users u
+         LEFT JOIN (${ledgerSubquery}) agg ON agg.customer_id = u.id
+         WHERE ${whereSql}
+         ORDER BY COALESCE(agg.current_balance, 0) DESC, COALESCE(agg.entry_count, 0) DESC, u.full_name ASC
+         LIMIT ? OFFSET ?`,
+        [...params, limit, offset],
+      ),
+    ]);
+
+    const gt = globalTotalsRows?.[0];
+    const totalDeducted = roundMoney(Number(gt?.total_deducted ?? 0));
+    const totalManualPaid = roundMoney(Number(gt?.total_manual_paid ?? 0));
+    const total = Number(countRows?.[0]?.cnt ?? 0);
+
+    return {
+      totals: {
+        totalBalance: roundMoney(Number(gt?.total_balance ?? 0)),
+        shopsWithDebt: Number(gt?.shops_with_debt ?? 0),
+        totalShops: Number(gt?.total_shops ?? 0),
+        totalAccrued: roundMoney(Number(gt?.total_accrued ?? 0)),
+        totalDeducted,
+        totalManualPaid,
+        totalSettled: roundMoney(totalDeducted + totalManualPaid),
+      },
+      items: (rows || []).map((r) => ({
+        shop: {
+          id: r.id,
+          fullName: r.full_name,
+          phone: r.phone,
+          email: r.email ?? null,
+          role: r.role,
+          status: r.status,
+        },
+        currentBalance: roundMoney(Number(r.current_balance ?? 0)),
+        totalAccrued: roundMoney(Number(r.total_accrued ?? 0)),
+        totalDeducted: roundMoney(Number(r.total_deducted ?? 0)),
+        totalManualPaid: roundMoney(Number(r.total_manual_paid ?? 0)),
+        entryCount: Number(r.entry_count ?? 0),
+      })),
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+    };
   }
 }

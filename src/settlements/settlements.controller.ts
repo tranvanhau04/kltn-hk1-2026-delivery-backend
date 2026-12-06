@@ -4,11 +4,15 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Inject,
+  Optional,
   Param,
   Patch,
   Post,
   Query,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
@@ -18,6 +22,7 @@ import { ShopDebtLedgerService } from './shop-debt-ledger.service';
 import { CodPayoutsService } from './cod-payouts.service';
 import { QueryShortfallsDto } from './dto/query-shortfalls.dto';
 import { ResolveShortfallDto } from './dto/resolve-shortfall.dto';
+import { QueryDebtsOverviewDto } from './dto/query-debts-overview.dto';
 import { QueryShopDebtLedgerDto } from './dto/query-shop-debt-ledger.dto';
 import { RecordDebtPaymentDto } from './dto/record-debt-payment.dto';
 import { CreatePayoutDto } from './dto/create-payout.dto';
@@ -33,7 +38,36 @@ export class SettlementsController {
     private readonly settlementsService: SettlementsService,
     private readonly shopDebtLedgerService: ShopDebtLedgerService,
     private readonly codPayoutsService: CodPayoutsService,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
+
+  private async invalidateDashboardCache(): Promise<void> {
+    if (this.cacheManager) {
+      await this.cacheManager.del('dashboard_stats').catch(() => undefined);
+    }
+  }
+
+  /**
+   * GET /api/settlements/summary
+   * ADMIN only — authoritative SQL aggregate KPIs for /dashboard/finance.
+   */
+  @Get('summary')
+  @Roles(UserRole.ADMIN)
+  async getFinanceSummary() {
+    return this.settlementsService.getFinanceSummary();
+  }
+
+  /**
+   * GET /api/settlements/debts/overview
+   * ADMIN only — paginated cross-shop debt summary & totals (no 100-shop truncation).
+   */
+  @Get('debts/overview')
+  @Roles(UserRole.ADMIN)
+  async getDebtsOverview(@Query() query: QueryDebtsOverviewDto) {
+    return this.settlementsService.getDebtsOverview(query);
+  }
 
   /**
    * GET /api/settlements/shortfalls
@@ -96,7 +130,9 @@ export class SettlementsController {
     @Body() dto: RecordDebtPaymentDto,
     @CurrentUser() user: JwtPayload,
   ) {
-    return this.shopDebtLedgerService.recordManualDebtPayment(customerId, dto, user);
+    const result = await this.shopDebtLedgerService.recordManualDebtPayment(customerId, dto, user);
+    await this.invalidateDashboardCache();
+    return result;
   }
 
   // ─── Phase 5.4: COD Payout & Settlement Finalization ─────────────────────────
@@ -122,7 +158,9 @@ export class SettlementsController {
   @HttpCode(HttpStatus.CREATED)
   @Roles(UserRole.ADMIN)
   async createPayout(@Body() dto: CreatePayoutDto, @CurrentUser() user: JwtPayload) {
-    return this.codPayoutsService.createPayout(dto, user);
+    const result = await this.codPayoutsService.createPayout(dto, user);
+    await this.invalidateDashboardCache();
+    return result;
   }
 
   /**
@@ -166,7 +204,9 @@ export class SettlementsController {
   @Patch('payouts/:id/confirm')
   @Roles(UserRole.ADMIN)
   async confirmPayout(@Param('id') payoutId: string, @CurrentUser() user: JwtPayload) {
-    return this.codPayoutsService.confirmPayout(payoutId, user);
+    const result = await this.codPayoutsService.confirmPayout(payoutId, user);
+    await this.invalidateDashboardCache();
+    return result;
   }
 
   /**
@@ -180,7 +220,9 @@ export class SettlementsController {
     @Body() dto: MarkPayoutPaidDto,
     @CurrentUser() user: JwtPayload,
   ) {
-    return this.codPayoutsService.markPayoutPaid(payoutId, dto, user);
+    const result = await this.codPayoutsService.markPayoutPaid(payoutId, dto, user);
+    await this.invalidateDashboardCache();
+    return result;
   }
 
   /**
@@ -194,7 +236,9 @@ export class SettlementsController {
     @Body() dto: FinalizeOffsetPayoutDto,
     @CurrentUser() user: JwtPayload,
   ) {
-    return this.codPayoutsService.finalizeOffsetPayout(payoutId, dto, user);
+    const result = await this.codPayoutsService.finalizeOffsetPayout(payoutId, dto, user);
+    await this.invalidateDashboardCache();
+    return result;
   }
 
   /**
@@ -208,6 +252,8 @@ export class SettlementsController {
     @Body() dto: CancelPayoutDto,
     @CurrentUser() user: JwtPayload,
   ) {
-    return this.codPayoutsService.cancelPayout(payoutId, dto, user);
+    const result = await this.codPayoutsService.cancelPayout(payoutId, dto, user);
+    await this.invalidateDashboardCache();
+    return result;
   }
 }

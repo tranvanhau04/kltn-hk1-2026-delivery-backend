@@ -31,6 +31,7 @@ import { UserRole } from '../entities/user.entity';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 
 @Controller('drivers')
+@Roles(UserRole.ADMIN, UserRole.DISPATCHER, UserRole.DRIVER)
 export class DriversController {
   constructor(private readonly driversService: DriversService) {}
 

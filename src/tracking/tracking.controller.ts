@@ -32,6 +32,7 @@ interface LocationDto {
 }
 
 @Controller()
+@Roles(UserRole.ADMIN, UserRole.DISPATCHER, UserRole.DRIVER)
 export class TrackingController {
   constructor(
     @InjectRepository(TrackingLog) private readonly logRepo: Repository<TrackingLog>,
@@ -276,7 +277,7 @@ export class TrackingController {
     // Load stops with order data
     const stops = await this.stopRepo.find({
       where: { routeId: route.id },
-      relations: ['order'],
+      relations: ['order', 'order.customer'],
       order: { sequenceNo: 'ASC' },
     });
 
@@ -346,6 +347,10 @@ export class TrackingController {
                 lng: Number(s.order.longitude),
                 weightKg: Number(s.order.weightKg ?? 0),
                 volumeM3: Number(s.order.volumeM3 ?? 0),
+                itemName: s.order.itemName ?? null,
+                customer: s.order.customer
+                  ? { fullName: s.order.customer.fullName }
+                  : null,
                 codAmount: Number(s.order.codAmount),
                 deliveryFee: Number(s.order.deliveryFee ?? 0),
                 insuranceFee: Number(s.order.insuranceFee ?? 0),

@@ -35,6 +35,24 @@ export function roundMoney(amount: number): number {
   return Math.round((Number(amount) || 0) * 100) / 100;
 }
 
+export function computeDriverCollectAmount(
+  order: Pick<Order, 'codAmount' | 'deliveryFee' | 'insuranceFee' | 'feePayer'>,
+): number {
+  const cod = Number(order.codAmount) || 0;
+  if (order.feePayer === FeePayer.RECEIVER) {
+    return roundMoney(cod + (Number(order.deliveryFee) || 0) + (Number(order.insuranceFee) || 0));
+  }
+  return roundMoney(cod);
+}
+
+export function deriveInitialCodSettlementStatus(
+  driverCollectAmount: number,
+): CodSettlementStatus {
+  return roundMoney(driverCollectAmount) > 0
+    ? CodSettlementStatus.PENDING_COLLECTION
+    : CodSettlementStatus.NONE;
+}
+
 /**
  * Total cash the driver MUST collect from the receiver at POD:
  * - SENDER pays shipping   -> codAmount
@@ -45,11 +63,7 @@ export function getExpectedDriverCollectAmount(order: OrderCodLike): number {
   if (order.driverCollectAmount !== undefined && order.driverCollectAmount !== null) {
     return roundMoney(Number(order.driverCollectAmount));
   }
-  const cod = Number(order.codAmount) || 0;
-  if (order.feePayer === FeePayer.RECEIVER) {
-    return roundMoney(cod + (Number(order.deliveryFee) || 0) + (Number(order.insuranceFee) || 0));
-  }
-  return roundMoney(cod);
+  return computeDriverCollectAmount(order);
 }
 
 /**
