@@ -8,6 +8,7 @@ export enum ServiceType {
 export enum PricingZoneScope {
   INTRA_CITY = 'INTRA_CITY',
   INTER_ZONE = 'INTER_ZONE',
+  INTRA_REGION = 'INTRA_REGION',
   INTER_REGION = 'INTER_REGION',
 }
 

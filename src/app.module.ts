@@ -19,7 +19,8 @@ import { StopsModule } from './stops/stops.module';
 import { S3Module } from './s3/s3.module';
 import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
 import { RolesGuard } from './auth/guards/roles.guard';
-import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { AppThrottlerGuard } from './common/guards/app-throttler.guard';
 import { CacheModule } from '@nestjs/cache-manager';
 import { redisStore } from 'cache-manager-redis-yet';
 import { ReportsModule } from './reports/reports.module';
@@ -31,6 +32,7 @@ import { PublicTrackingModule } from './public-tracking/public-tracking.module';
 import { PickupsModule } from './pickups/pickups.module';
 import { HubModule } from './hub/hub.module';
 import { SettlementsModule } from './settlements/settlements.module';
+import { TransfersModule } from './transfers/transfers.module';
 
 @Module({
   imports: [
@@ -40,7 +42,7 @@ import { SettlementsModule } from './settlements/settlements.module';
     ThrottlerModule.forRoot([
       {
         ttl: 60000,
-        limit: 100,
+        limit: 120,
       },
     ]),
     CacheModule.registerAsync({
@@ -135,13 +137,14 @@ import { SettlementsModule } from './settlements/settlements.module';
     PickupsModule,
     HubModule,
     SettlementsModule,
+    TransfersModule,
   ],
   controllers: [AppController],
   providers: [
     AppService,
     {
       provide: APP_GUARD,
-      useClass: ThrottlerGuard,
+      useClass: AppThrottlerGuard,
     },
     {
       provide: APP_GUARD,

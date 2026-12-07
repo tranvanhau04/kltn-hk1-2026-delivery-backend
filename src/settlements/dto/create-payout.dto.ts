@@ -1,4 +1,12 @@
-import { ArrayUnique, IsArray, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
+import {
+  ArrayMaxSize,
+  ArrayUnique,
+  IsArray,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  MaxLength,
+} from 'class-validator';
 
 export class CreatePayoutDto {
   @IsString({ message: 'customerId phải là chuỗi hợp lệ' })
@@ -11,6 +19,7 @@ export class CreatePayoutDto {
    */
   @IsOptional()
   @IsArray({ message: 'orderIds phải là mảng chuỗi' })
+  @ArrayMaxSize(200, { message: 'Mỗi phiếu chi chỉ được chọn tối đa 200 đơn hàng' })
   @ArrayUnique({ message: 'Danh sách orderIds không được chứa mã đơn trùng lặp' })
   @IsString({ each: true })
   orderIds?: string[];

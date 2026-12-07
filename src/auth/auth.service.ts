@@ -346,7 +346,7 @@ export class AuthService {
       return neutralResponse;
     }
 
-    if (isDev) {
+    if (isDev && process.env.ALLOW_DEBUG_OTP === 'true') {
       return {
         statusCode: 200,
         message:

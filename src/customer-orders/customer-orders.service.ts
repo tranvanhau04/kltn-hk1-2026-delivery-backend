@@ -26,11 +26,20 @@ import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { CustomerAddress } from '../entities/customer-address.entity';
 import { Stop } from '../entities/stop.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
+import { PickupTask } from '../entities/pickup-task.entity';
+import { HubTransferItem } from '../entities/hub-transfer-item.entity';
 import { GeocodingService } from '../geocoding/geocoding.service';
 import { PricingEstimateResult, PricingService } from '../pricing/pricing.service';
 import { S3Service } from '../s3/s3.service';
 import { CreateCustomerOrderDto } from './dto/create-customer-order.dto';
 import { CancelCustomerOrderDto, QueryCustomerOrdersDto } from './dto/query-customer-orders.dto';
+
+export interface CustomerOrderDepotBrief {
+  id: string;
+  name: string;
+  regionId: string;
+  address: string;
+}
 
 export interface CustomerOrderResponse {
   id: string;
@@ -40,6 +49,14 @@ export interface CustomerOrderResponse {
   pickupMethod: PickupMethod;
   serviceType: ServiceType;
   feePayer: FeePayer;
+  pickupDepotId: string | null;
+  depotId: string | null;
+  currentDepotId: string | null;
+  pickupDepot: CustomerOrderDepotBrief | null;
+  deliveryDepot: CustomerOrderDepotBrief | null;
+  currentDepot: CustomerOrderDepotBrief | null;
+  routeScope: string | null;
+  requiresTransfer: boolean;
   senderName: string | null;
   senderPhone: string | null;
   pickupAddress: string | null;
@@ -141,7 +158,24 @@ export class CustomerOrdersService {
       .join(', ');
   }
 
+  private toDepotBrief(depot?: Order['depot']): CustomerOrderDepotBrief | null {
+    if (!depot) return null;
+    return {
+      id: depot.id,
+      name: depot.name,
+      regionId: depot.regionId,
+      address: depot.address,
+    };
+  }
+
   private toResponse(order: Order): CustomerOrderResponse {
+    const pickupDepotId = order.pickupDepotId ?? null;
+    const depotId = order.depotId ?? null;
+    const requiresTransfer =
+      order.pricingSnapshot?.requiresTransfer !== undefined
+        ? Boolean(order.pricingSnapshot.requiresTransfer)
+        : Boolean(pickupDepotId && depotId && pickupDepotId !== depotId);
+
     return {
       id: order.id,
       code: order.code,
@@ -150,6 +184,14 @@ export class CustomerOrdersService {
       pickupMethod: order.pickupMethod,
       serviceType: order.serviceType,
       feePayer: order.feePayer,
+      pickupDepotId,
+      depotId,
+      currentDepotId: order.currentDepotId ?? null,
+      pickupDepot: this.toDepotBrief(order.pickupDepot),
+      deliveryDepot: this.toDepotBrief(order.depot),
+      currentDepot: this.toDepotBrief(order.currentDepot),
+      routeScope: order.pricingSnapshot?.routeScope ?? null,
+      requiresTransfer,
       senderName: order.senderName ?? null,
       senderPhone: order.senderPhone ?? null,
       pickupAddress: order.pickupAddress ?? null,
@@ -334,6 +376,35 @@ export class CustomerOrdersService {
     const declaredValue = Number(dto.declaredValue ?? 0);
     const weightKg = Number(dto.weightKg);
     const volumeM3 = dto.volumeM3 !== undefined ? Number(dto.volumeM3) : 0.01;
+    const trimmedItemName = dto.itemName.trim();
+
+    // Anti-double-click / duplicate-order spam guard (10s sliding window for identical order from same Shop)
+    const dupQb =
+      typeof this.orderRepo.createQueryBuilder === 'function'
+        ? this.orderRepo.createQueryBuilder('o')
+        : null;
+    if (dupQb && typeof dupQb.where === 'function') {
+      const duplicateWindowStart = new Date(Date.now() - 10_000);
+      const recentDuplicate = await dupQb
+        .where('o.customer_id = :customerId', { customerId })
+        .andWhere('o.status != :cancelled', { cancelled: OrderStatus.CANCELLED })
+        .andWhere('o.receiver_phone = :receiverPhone', { receiverPhone: delivery.contactPhone })
+        .andWhere('o.delivery_address = :deliveryAddress', { deliveryAddress: delivery.address })
+        .andWhere('o.item_name = :itemName', { itemName: trimmedItemName })
+        .andWhere('o.cod_amount = :codAmount', { codAmount })
+        .andWhere('o.created_at >= :since', { since: duplicateWindowStart })
+        .orderBy('o.created_at', 'DESC')
+        .getOne();
+
+      if (recentDuplicate) {
+        throw new ConflictException({
+          code: 'DUPLICATE_ORDER_DETECTED',
+          existingOrderId: recentDuplicate.id,
+          existingOrderCode: recentDuplicate.code,
+          message: `Bạn vừa tạo vận đơn giống hệt (${recentDuplicate.code}) trong vài giây trước. Vui lòng kiểm tra danh sách đơn để tránh tạo trùng do bấm đúp.`,
+        });
+      }
+    }
 
     // Server-side Pricing Engine calculation (same exact logic as POST /api/pricing/estimate)
     const pricing = await this.pricingService.estimate({
@@ -356,9 +427,11 @@ export class CustomerOrdersService {
       order.source = OrderSource.ONLINE;
       order.status = OrderStatus.CREATED;
 
-      // Origin Hub suggested from nearest pickup Hub; delivery depotId remains null until Hub sort-ready
+      // Auto-assign origin Pickup Hub and destination Delivery Hub from nearest Hubs;
+      // currentDepotId remains null until physical Hub scan-inbound.
       order.pickupDepotId = pricing.nearestPickupHubId;
-      order.depotId = null;
+      order.depotId = pricing.nearestDeliveryHubId;
+      order.currentDepotId = null;
       order.driverId = null;
       order.pickupDriverId = null;
       order.dispatcherId = null;
@@ -423,6 +496,9 @@ export class CustomerOrdersService {
 
     const qb = this.orderRepo
       .createQueryBuilder('order')
+      .leftJoinAndSelect('order.pickupDepot', 'pickupDepot')
+      .leftJoinAndSelect('order.depot', 'depot')
+      .leftJoinAndSelect('order.currentDepot', 'currentDepot')
       .where('order.customer_id = :customerId', { customerId });
 
     if (query.status) {
@@ -464,6 +540,7 @@ export class CustomerOrdersService {
   async findOne(customerId: string, id: string): Promise<CustomerOrderDetailResponse> {
     const order = await this.orderRepo.findOne({
       where: { id, customerId },
+      relations: ['pickupDepot', 'depot', 'currentDepot'],
     });
     if (!order) {
       throw new NotFoundException('Không tìm thấy vận đơn');
@@ -474,28 +551,36 @@ export class CustomerOrdersService {
       order: { createdAt: 'ASC' },
     });
 
-    const statusRank: Record<string, number> = {
-      [OrderStatus.CREATED]: 1,
-      [OrderStatus.CONFIRMED]: 2,
-      [OrderStatus.PICKUP_ASSIGNED]: 3,
-      [OrderStatus.PICKING_UP]: 4,
-      [OrderStatus.PICKED_UP]: 5,
-      [OrderStatus.AT_HUB]: 6,
-      [OrderStatus.NEW]: 7,
-      [OrderStatus.ASSIGNED]: 8,
-      [OrderStatus.IN_TRANSIT]: 9,
-      [OrderStatus.RESCHEDULED]: 10,
-      [OrderStatus.DELIVERED]: 11,
-      [OrderStatus.FAILED]: 11,
-      [OrderStatus.RETURNING]: 12,
-      [OrderStatus.RETURNED]: 13,
-      [OrderStatus.CANCELLED]: 14,
+    const getRank = (h: OrderStatusHistory): number => {
+      if (h.status === (OrderStatus.AT_HUB as string) && h.note?.includes('Đã đến')) {
+        return 9;
+      }
+      const statusRank: Record<string, number> = {
+        [OrderStatus.CREATED]: 1,
+        [OrderStatus.CONFIRMED]: 2,
+        [OrderStatus.PICKUP_ASSIGNED]: 3,
+        [OrderStatus.PICKING_UP]: 4,
+        [OrderStatus.PICKED_UP]: 5,
+        [OrderStatus.AT_HUB]: 6,
+        [OrderStatus.READY_FOR_TRANSFER]: 7,
+        [OrderStatus.IN_TRANSFER]: 8,
+        [OrderStatus.NEW]: 10,
+        [OrderStatus.ASSIGNED]: 11,
+        [OrderStatus.IN_TRANSIT]: 12,
+        [OrderStatus.RESCHEDULED]: 13,
+        [OrderStatus.DELIVERED]: 14,
+        [OrderStatus.FAILED]: 14,
+        [OrderStatus.RETURNING]: 15,
+        [OrderStatus.RETURNED]: 16,
+        [OrderStatus.CANCELLED]: 17,
+      };
+      return statusRank[h.status] ?? 99;
     };
     histories.sort((a, b) => {
       const secA = Math.floor(new Date(a.createdAt).getTime() / 1000);
       const secB = Math.floor(new Date(b.createdAt).getTime() / 1000);
       if (secA !== secB) return secA - secB;
-      const rankDiff = (statusRank[a.status] ?? 99) - (statusRank[b.status] ?? 99);
+      const rankDiff = getRank(a) - getRank(b);
       if (rankDiff !== 0) return rankDiff;
       const msDiff = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
       if (msDiff !== 0) return msDiff;
@@ -552,6 +637,19 @@ export class CustomerOrdersService {
           code: 'ORDER_NOT_CANCELLABLE',
           message: `Không thể hủy đơn hàng ở trạng thái ${order.status}. Khách hàng chỉ có thể tự hủy khi đơn ở trạng thái CREATED hoặc CONFIRMED.`,
         });
+      }
+
+      if (typeof manager.findOne === 'function') {
+        const [activePickup, activeTransfer] = await Promise.all([
+          manager.findOne(PickupTask, { where: { activeOrderId: order.id } }),
+          manager.findOne(HubTransferItem, { where: { activeOrderId: order.id } }),
+        ]);
+        if (activePickup || activeTransfer) {
+          throw new ConflictException({
+            code: 'ORDER_NOT_CANCELLABLE',
+            message: 'Đơn hàng đang được vận hành lấy hàng hoặc trung chuyển, không thể tự hủy.',
+          });
+        }
       }
 
       order.status = OrderStatus.CANCELLED;

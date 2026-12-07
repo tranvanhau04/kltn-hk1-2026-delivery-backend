@@ -4,6 +4,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  UnprocessableEntityException,
   Inject,
   Optional,
 } from '@nestjs/common';
@@ -21,10 +22,12 @@ import { Route } from '../entities/route.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
 import { PickupTask } from '../entities/pickup-task.entity';
 import { CodPayoutItem } from '../entities/cod-payout-item.entity';
+import { HubTransferItem } from '../entities/hub-transfer-item.entity';
 import { GeocodingService } from '../geocoding/geocoding.service';
 import { TrackingGateway } from '../tracking/tracking.gateway';
+import { haversineKm } from '../vrp/strategies/haversine-fallback.strategy';
 import { UpdateCoordinatesDto } from './dto/update-coordinates.dto';
-import { QueryOrderDto } from './dto/query-order.dto';
+import { MAX_ORDER_PAGE_LIMIT, QueryOrderDto } from './dto/query-order.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { UpdateOrderDto } from './dto/update-order.dto';
 import { StartReturnDto } from './dto/start-return.dto';
@@ -123,6 +126,9 @@ export class OrdersService {
     @Optional()
     @Inject(CACHE_MANAGER)
     private readonly cacheManager?: Cache,
+    @Optional()
+    @InjectRepository(HubTransferItem)
+    private readonly transferItemRepo?: Repository<HubTransferItem>,
   ) {}
 
   private async invalidateDashboardCache(): Promise<void> {
@@ -135,6 +141,26 @@ export class OrdersService {
     order: Order,
     options?: { checkLockedCodSettlement?: boolean },
   ): Promise<void> {
+    if (
+      order.status === OrderStatus.READY_FOR_TRANSFER ||
+      order.status === OrderStatus.IN_TRANSFER
+    ) {
+      throw new ConflictException(
+        `Đơn hàng ${order.code} đang ở trạng thái trung chuyển liên kho (${order.status}). Không thể chỉnh sửa, hủy hoặc gán tài xế trực tiếp.`,
+      );
+    }
+
+    if (this.transferItemRepo && typeof this.transferItemRepo.findOne === 'function') {
+      const activeTransfer = await this.transferItemRepo.findOne({
+        where: { activeOrderId: order.id },
+      });
+      if (activeTransfer) {
+        throw new ConflictException(
+          `Đơn hàng ${order.code} đang nằm trong chuyến trung chuyển liên kho hoạt động. Vui lòng thao tác qua luồng Trung chuyển Hub.`,
+        );
+      }
+    }
+
     if (this.pickupTaskRepo && typeof this.pickupTaskRepo.findOne === 'function') {
       const activePickup = await this.pickupTaskRepo.findOne({
         where: { activeOrderId: order.id },
@@ -169,11 +195,17 @@ export class OrdersService {
   }
 
   /** Returns all orders based on query filters */
-  async findAll(query: QueryOrderDto): Promise<{ data: OrderWithDriver[]; total: number }> {
-    const { status, zoneId, hubId, regionId, search, page = 1, limit = 50 } = query;
+  async findAll(
+    query: QueryOrderDto,
+  ): Promise<{ data: OrderWithDriver[]; total: number; page: number; limit: number }> {
+    const { status, zoneId, hubId, regionId, search } = query;
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.min(MAX_ORDER_PAGE_LIMIT, Math.max(1, Number(query.limit) || 50));
     const qb = this.orderRepo
       .createQueryBuilder('order')
       .leftJoinAndSelect('order.depot', 'depot')
+      .leftJoinAndSelect('order.pickupDepot', 'pickupDepot')
+      .leftJoinAndSelect('order.currentDepot', 'currentDepot')
       .leftJoin('stops', 'stop', 'stop.order_id = order.id')
       .leftJoin('routes', 'route', 'route.id = stop.route_id')
       .leftJoin('users', 'driver_user', 'driver_user.id = route.driver_id')
@@ -229,22 +261,23 @@ export class OrdersService {
         driverId,
       });
     });
-    return { data, total };
+    return { data, total, page, limit };
   }
 
-  /** Returns orders with status NEW or RESCHEDULED filtered by hubId or regionId (or all if neither) */
+  /** Returns orders with status NEW or RESCHEDULED physically located at hubId (or regionId) */
   async findPool(hubId?: string, regionId?: string): Promise<Order[]> {
     const qb = this.orderRepo
       .createQueryBuilder('order')
       .leftJoinAndSelect('order.depot', 'depot')
+      .leftJoinAndSelect('order.currentDepot', 'currentDepot')
       .where('order.status IN (:...poolStatuses)', {
         poolStatuses: [OrderStatus.NEW, OrderStatus.RESCHEDULED],
       });
 
     if (hubId) {
-      qb.andWhere('order.depot_id = :hubId', { hubId });
+      qb.andWhere('COALESCE(order.current_depot_id, order.depot_id) = :hubId', { hubId });
     } else if (regionId) {
-      qb.andWhere('depot.region_id = :regionId', { regionId });
+      qb.andWhere('COALESCE(currentDepot.region_id, depot.region_id) = :regionId', { regionId });
     }
 
     qb.orderBy('order.createdAt', 'DESC');
@@ -284,6 +317,7 @@ export class OrdersService {
       .createQueryBuilder('order')
       .leftJoinAndSelect('order.depot', 'depot')
       .leftJoinAndSelect('order.pickupDepot', 'pickupDepot')
+      .leftJoinAndSelect('order.currentDepot', 'currentDepot')
       .leftJoinAndSelect('order.customer', 'customer')
       .leftJoin('stops', 'stop', 'stop.order_id = order.id')
       .leftJoin('routes', 'route', 'route.id = stop.route_id')
@@ -451,22 +485,46 @@ export class OrdersService {
     let lng = dto.longitude;
 
     if (!lat || !lng || lat === 0 || lng === 0) {
-      const depot = await this.depotRepo.findOne({
-        where: dto.depotId ? { id: dto.depotId } : {},
-      });
-      const fallbackLat = depot ? Number(depot.latitude) : DEFAULT_DEPOT_LAT;
-      const fallbackLng = depot ? Number(depot.longitude) : DEFAULT_DEPOT_LNG;
-      const geo = await this.geocodingService.geocodeAddress(
-        order.deliveryAddress,
-        fallbackLat,
-        fallbackLng,
-      );
+      const geo = await this.geocodingService.geocodeAddress(order.deliveryAddress, 0, 0);
+      if (!geo.isGeocoded) {
+        throw new UnprocessableEntityException({
+          code: 'GEOCODING_FAILED',
+          message:
+            'Không thể xác định tọa độ chính xác cho địa chỉ giao hàng. Vui lòng nhập địa chỉ rõ hơn (kèm Quận/Huyện, Tỉnh/Thành phố) hoặc ghim trực tiếp vị trí trên bản đồ.',
+        });
+      }
       lat = geo.latitude;
       lng = geo.longitude;
     }
 
     order.latitude = lat;
     order.longitude = lng;
+
+    // Auto-resolve nearest delivery Hub if depotId was not provided
+    if (!order.depotId) {
+      const allDepots =
+        typeof this.depotRepo.find === 'function' ? await this.depotRepo.find() : [];
+      if (allDepots.length > 0) {
+        let bestDepot = allDepots[0];
+        let bestDist = haversineKm(
+          lat,
+          lng,
+          Number(bestDepot.latitude),
+          Number(bestDepot.longitude),
+        );
+        for (let i = 1; i < allDepots.length; i++) {
+          const d = allDepots[i];
+          const dist = haversineKm(lat, lng, Number(d.latitude), Number(d.longitude));
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestDepot = d;
+          }
+        }
+        order.depotId = bestDepot.id;
+      }
+    }
+    order.pickupDepotId = order.pickupDepotId ?? order.depotId;
+    order.currentDepotId = order.depotId;
 
     const history = new OrderStatusHistory();
     history.id = crypto.randomUUID();
@@ -492,11 +550,17 @@ export class OrdersService {
   async updateCoordinates(id: string, dto: UpdateCoordinatesDto): Promise<Order> {
     const order = await this.findById(id);
 
-    if (order.status === OrderStatus.DELIVERED) {
+    if (
+      order.status === OrderStatus.DELIVERED ||
+      order.status === OrderStatus.CANCELLED ||
+      order.status === OrderStatus.RETURNED
+    ) {
       throw new BadRequestException(
-        'Không thể thay đổi tọa độ của đơn hàng đã được giao thành công (DELIVERED).',
+        `Không thể thay đổi tọa độ của đơn hàng ở trạng thái ${order.status}.`,
       );
     }
+
+    await this.assertNoActiveOperationalLocks(order);
 
     order.latitude = dto.latitude;
     order.longitude = dto.longitude;
@@ -588,6 +652,12 @@ export class OrdersService {
       );
     }
 
+    if (status === OrderStatus.READY_FOR_TRANSFER || status === OrderStatus.IN_TRANSFER) {
+      throw new ConflictException(
+        'Vui lòng thao tác chuyển trạng thái trung chuyển liên kho thông qua luồng Hub / Trung chuyển (/hub/sort-ready và /transfers).',
+      );
+    }
+
     if (order.status === OrderStatus.NEW && status === OrderStatus.DELIVERED) {
       throw new BadRequestException(
         'Không thể chuyển trực tiếp đơn hàng từ NEW sang DELIVERED khi chưa phân công và giao hàng.',
@@ -676,6 +746,15 @@ export class OrdersService {
         );
       }
 
+      const activeTransfer = await manager.findOne(HubTransferItem, {
+        where: { activeOrderId: order.id },
+      });
+      if (activeTransfer) {
+        throw new ConflictException(
+          `Đơn hàng ${order.code} đang nằm trong chuyến trung chuyển liên kho hoạt động.`,
+        );
+      }
+
       const activePayout = await manager.findOne(CodPayoutItem, {
         where: { activeOrderId: order.id },
       });
@@ -733,6 +812,27 @@ export class OrdersService {
         );
       }
 
+      const activeTransfer = await manager.findOne(HubTransferItem, {
+        where: { activeOrderId: order.id },
+      });
+      if (activeTransfer) {
+        throw new ConflictException(
+          `Đơn hàng ${order.code} đang trong chuyến trung chuyển hoàn về kho nguồn, không thể xác nhận đã hoàn về Shop.`,
+        );
+      }
+
+      // Inter-province / cross-hub return guard: physical currentDepotId MUST equal pickupDepotId
+      const physicalDepotId = order.currentDepotId ?? order.depotId;
+      if (order.pickupDepotId && physicalDepotId && physicalDepotId !== order.pickupDepotId) {
+        const originDepot = await manager.findOne(Depot, {
+          where: { id: order.pickupDepotId },
+        });
+        const originHubLabel = originDepot?.name ?? order.pickupDepotId;
+        throw new ConflictException(
+          `Đơn hàng chưa trung chuyển về kho nguồn ${originHubLabel}, không thể xác nhận đã hoàn về Shop`,
+        );
+      }
+
       const activePayout = await manager.findOne(CodPayoutItem, {
         where: { activeOrderId: order.id },
       });
@@ -786,10 +886,18 @@ export class OrdersService {
       order.status === OrderStatus.DELIVERED ||
       order.status === OrderStatus.CANCELLED ||
       order.status === OrderStatus.RETURNING ||
-      order.status === OrderStatus.RETURNED
+      order.status === OrderStatus.RETURNED ||
+      order.status === OrderStatus.READY_FOR_TRANSFER ||
+      order.status === OrderStatus.IN_TRANSFER ||
+      order.status === OrderStatus.CREATED ||
+      order.status === OrderStatus.CONFIRMED ||
+      order.status === OrderStatus.PICKUP_ASSIGNED ||
+      order.status === OrderStatus.PICKING_UP ||
+      order.status === OrderStatus.PICKED_UP ||
+      order.status === OrderStatus.AT_HUB
     ) {
       throw new ConflictException(
-        `Không thể phân công tài xế cho đơn hàng ở trạng thái ${order.status}.`,
+        `Không thể phân công tài xế giao hàng cho đơn ở trạng thái ${order.status}.`,
       );
     }
 

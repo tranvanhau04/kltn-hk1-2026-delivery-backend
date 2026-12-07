@@ -413,15 +413,55 @@ describe('Phase 4 – First-Mile Pickup, Hub Intake, VRP Handoff & RBAC (Live In
       .send({ orderCode, hubId: hub1.id })
       .expect(409);
 
-    // Step 16: Hub sorts ready to Delivery Hub (hub2 in same region) -> Order NEW
+    // Step 16: Hub sorts ready to Delivery Hub (hub2):
+    // - If hub2 !== hub1: branches to READY_FOR_TRANSFER -> create/dispatch/arrive HubTransfer -> sort-ready at hub2 -> NEW
+    // - If hub2 === hub1: immediately transitions AT_HUB -> NEW
     const sortRes = await request(app.getHttpServer())
       .post('/api/hub/sort-ready')
       .set('Authorization', `Bearer ${dispatcherToken}`)
       .send({ orderId, deliveryDepotId: hub2.id })
       .expect(200);
     const sortBody = sortRes.body as SortReadyBody;
-    expect(sortBody.order.status).toBe(OrderStatus.NEW);
     expect(sortBody.order.depotId).toBe(hub2.id);
+
+    if (hub1.id !== hub2.id) {
+      expect(sortBody.order.status).toBe(OrderStatus.READY_FOR_TRANSFER);
+
+      // Middle-mile transfer: create -> dispatch (IN_TRANSFER) -> arrive at hub2 (AT_HUB) -> sort-ready at hub2 (NEW)
+      const createTrfRes = await request(app.getHttpServer())
+        .post('/api/transfers')
+        .set('Authorization', `Bearer ${dispatcherToken}`)
+        .send({
+          fromDepotId: hub1.id,
+          toDepotId: hub2.id,
+          orderIds: [orderId],
+          vehiclePlate: '51C-E2E99',
+          driverName: 'Tài xế Trung Chuyển E2E',
+        })
+        .expect(201);
+      const transferId = (createTrfRes.body as { id: string }).id;
+
+      await request(app.getHttpServer())
+        .post(`/api/transfers/${transferId}/dispatch`)
+        .set('Authorization', `Bearer ${dispatcherToken}`)
+        .send({})
+        .expect(200);
+
+      await request(app.getHttpServer())
+        .post(`/api/transfers/${transferId}/arrive`)
+        .set('Authorization', `Bearer ${dispatcherToken}`)
+        .send({})
+        .expect(200);
+
+      const destSortRes = await request(app.getHttpServer())
+        .post('/api/hub/sort-ready')
+        .set('Authorization', `Bearer ${dispatcherToken}`)
+        .send({ orderId, deliveryDepotId: hub2.id })
+        .expect(200);
+      expect((destSortRes.body as SortReadyBody).order.status).toBe(OrderStatus.NEW);
+    } else {
+      expect(sortBody.order.status).toBe(OrderStatus.NEW);
+    }
 
     // Step 17: Order immediately appears in VRP order pool filtered strictly by hubId=hub2.id (and NOT hub1.id)
     const poolRes = await request(app.getHttpServer())

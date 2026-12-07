@@ -47,6 +47,12 @@ import { ProofOfDelivery } from '../src/entities/proof-of-delivery.entity';
 import { CodPayout, CodPayoutStatus } from '../src/entities/cod-payout.entity';
 import { CodPayoutItem } from '../src/entities/cod-payout-item.entity';
 import { ShopDebtEntryType, ShopDebtLedger } from '../src/entities/shop-debt-ledger.entity';
+import {
+  HubTransfer,
+  HubTransferDirection,
+  HubTransferStatus,
+} from '../src/entities/hub-transfer.entity';
+import { HubTransferItem } from '../src/entities/hub-transfer-item.entity';
 import { findZoneForPoint } from '../src/common/utils/geojson-zone.util';
 import {
   computeDriverCollectAmount,
@@ -83,11 +89,18 @@ function assertLocalDatabaseOnly(): void {
 
 const IDS = {
   regionHcm: 'region00-0000-0000-0000-000000000001',
+  regionCentral: 'region00-0000-0000-0000-000000000002',
+  regionNorth: 'region00-0000-0000-0000-000000000003',
   hubGoVap: 'depot000-0000-0000-0000-000000000001',
   hubBinhThanh: 'depot000-0000-0000-0000-000000000002',
   hubQuan1: 'depot000-0000-0000-0000-000000000003',
   hubThuDuc: 'depot000-0000-0000-0000-000000000004',
   hubTanBinh: 'depot000-0000-0000-0000-000000000005',
+  hubHaNoi: 'depot000-0000-0000-0000-000000000006',
+  hubDaNang: 'depot000-0000-0000-0000-000000000007',
+  hubNhaTrang: 'depot000-0000-0000-0000-000000000008',
+  hubGiaLai: 'depot000-0000-0000-0000-000000000009',
+  hubCanTho: 'depot000-0000-0000-0000-000000000010',
 
   zoneGoVap: 'zone0000-0000-0000-0000-000000000001',
   zoneBinhThanh: 'zone0000-0000-0000-0000-000000000002',
@@ -100,6 +113,10 @@ const IDS = {
   ruleExpIntra: 'prule000-0000-0000-0000-000000000002',
   ruleStdInter: 'prule000-0000-0000-0000-000000000003',
   ruleExpInter: 'prule000-0000-0000-0000-000000000004',
+  ruleStdIntraRegion: 'prule000-0000-0000-0000-000000000005',
+  ruleExpIntraRegion: 'prule000-0000-0000-0000-000000000006',
+  ruleStdInterRegion: 'prule000-0000-0000-0000-000000000007',
+  ruleExpInterRegion: 'prule000-0000-0000-0000-000000000008',
 
   admin: 'u0000000-0000-0000-0000-000000000001',
   dispatcher: 'u0000000-0000-0000-0000-000000000002',
@@ -118,6 +135,9 @@ const IDS = {
   driver7: 'drv00000-0000-0000-0000-000000000007',
   driver8: 'drv00000-0000-0000-0000-000000000008',
   driver9: 'drv00000-0000-0000-0000-000000000009',
+  driver10: 'drv00000-0000-0000-0000-000000000010',
+  driver11: 'drv00000-0000-0000-0000-000000000011',
+  driver12: 'drv00000-0000-0000-0000-000000000012',
 };
 
 const ZONE_POLYGONS: Array<{ id: string; name: string; boundaryGeoJson: string }> = [
@@ -278,13 +298,29 @@ function buildPricingSnapshot(
   pickupHubId: string,
   deliveryHubId: string,
 ): OrderPricingSnapshot {
+  const isInterRegion = ruleCode.includes('INTER_REGION');
+  const isIntraRegion = ruleCode.includes('INTRA_REGION');
+  const isInterZone = ruleCode.includes('INTER_ZONE');
+  const zoneScope = isInterRegion
+    ? PricingZoneScope.INTER_REGION
+    : isIntraRegion
+      ? PricingZoneScope.INTRA_REGION
+      : isInterZone
+        ? PricingZoneScope.INTER_ZONE
+        : PricingZoneScope.INTRA_CITY;
   return {
     ruleCode,
     serviceType,
-    zoneScope: ruleCode.includes('INTER') ? PricingZoneScope.INTER_ZONE : PricingZoneScope.INTRA_CITY,
-    distanceKm: 5.8,
-    straightLineKm: 4.3,
-    distanceSource: 'OSRM',
+    zoneScope,
+    routeScope: isInterRegion
+      ? 'INTER_REGION'
+      : pickupHubId === deliveryHubId
+        ? 'INTRA_HUB'
+        : 'INTRA_REGION',
+    requiresTransfer: pickupHubId !== deliveryHubId,
+    distanceKm: isInterRegion ? 1425 : isIntraRegion ? 185 : 5.8,
+    straightLineKm: isInterRegion ? 1140 : isIntraRegion ? 148 : 4.3,
+    distanceSource: isInterRegion || isIntraRegion ? 'HAVERSINE_NATIONWIDE' : 'OSRM_DRIVING',
     isFallbackDistance: false,
     fallbackReason: null,
     baseFee: deliveryFee,
@@ -293,7 +329,7 @@ function buildPricingSnapshot(
     insuranceFee,
     returnFeeRate: 0.5,
     estimatedReturnFee: roundMoney(deliveryFee * 0.5),
-    maxAllowedKm: 50,
+    maxAllowedKm: isInterRegion || isIntraRegion ? 5000 : 50,
     nearestPickupHubId: pickupHubId,
     nearestDeliveryHubId: deliveryHubId,
   };
@@ -453,6 +489,8 @@ async function run(): Promise<void> {
       CodPayout,
       CodPayoutItem,
       ShopDebtLedger,
+      HubTransfer,
+      HubTransferItem,
     ],
     synchronize: false,
     logging: false,
@@ -467,6 +505,8 @@ async function run(): Promise<void> {
     // ── 0. Clean transactional & reference tables cleanly ─────────────────────
     await dataSource.query('SET FOREIGN_KEY_CHECKS = 0');
     const tablesToClear = [
+      'hub_transfer_items',
+      'hub_transfers',
       'cod_payout_items',
       'shop_debt_ledgers',
       'cod_payouts',
@@ -516,15 +556,29 @@ async function run(): Promise<void> {
     const payoutRepo = dataSource.getRepository(CodPayout);
     const payoutItemRepo = dataSource.getRepository(CodPayoutItem);
     const debtRepo = dataSource.getRepository(ShopDebtLedger);
+    const transferRepo = dataSource.getRepository(HubTransfer);
+    const transferItemRepo = dataSource.getRepository(HubTransferItem);
 
-    await regionRepo.save(
+    await regionRepo.save([
       regionRepo.create({
         id: IDS.regionHcm,
-        code: 'HCM',
-        name: 'TP. Hồ Chí Minh',
-        description: 'Vùng vận hành TP. Hồ Chí Minh — Mạng lưới 5 Hub nội thành & Thủ Đức.',
+        code: 'SOUTH',
+        name: 'Miền Nam',
+        description: 'Vùng vận hành Miền Nam (TP.HCM, Cần Thơ & các tỉnh phía Nam).',
       }),
-    );
+      regionRepo.create({
+        id: IDS.regionCentral,
+        code: 'CENTRAL',
+        name: 'Miền Trung',
+        description: 'Vùng vận hành Miền Trung & Tây Nguyên (Đà Nẵng, Nha Trang, Gia Lai).',
+      }),
+      regionRepo.create({
+        id: IDS.regionNorth,
+        code: 'NORTH',
+        name: 'Miền Bắc',
+        description: 'Vùng vận hành Miền Bắc (Hà Nội & các tỉnh phía Bắc).',
+      }),
+    ]);
 
     await depotRepo.save([
       depotRepo.create({
@@ -576,6 +630,56 @@ async function run(): Promise<void> {
         longitude: 106.6558,
         capacity: 1200,
         contactPhone: '02838000105',
+      }),
+      depotRepo.create({
+        id: IDS.hubHaNoi,
+        regionId: IDS.regionNorth,
+        name: 'Hub Hà Nội - Cầu Giấy',
+        address: '120 Xuân Thủy, Quận Cầu Giấy, TP. Hà Nội',
+        latitude: 21.0368,
+        longitude: 105.7826,
+        capacity: 2000,
+        contactPhone: '02438000106',
+      }),
+      depotRepo.create({
+        id: IDS.hubDaNang,
+        regionId: IDS.regionCentral,
+        name: 'Hub Đà Nẵng - Hải Châu',
+        address: '88 Nguyễn Văn Linh, Quận Hải Châu, TP. Đà Nẵng',
+        latitude: 16.0604,
+        longitude: 108.2165,
+        capacity: 1500,
+        contactPhone: '02368000107',
+      }),
+      depotRepo.create({
+        id: IDS.hubNhaTrang,
+        regionId: IDS.regionCentral,
+        name: 'Hub Nha Trang - Khánh Hòa',
+        address: '42 Thái Nguyên, TP. Nha Trang, Khánh Hòa',
+        latitude: 12.2451,
+        longitude: 109.1886,
+        capacity: 1000,
+        contactPhone: '02588000108',
+      }),
+      depotRepo.create({
+        id: IDS.hubGiaLai,
+        regionId: IDS.regionCentral,
+        name: 'Hub Gia Lai - Pleiku',
+        address: '156 Hùng Vương, TP. Pleiku, Gia Lai',
+        latitude: 13.9833,
+        longitude: 108.0,
+        capacity: 1000,
+        contactPhone: '02698000109',
+      }),
+      depotRepo.create({
+        id: IDS.hubCanTho,
+        regionId: IDS.regionHcm,
+        name: 'Hub Cần Thơ - Ninh Kiều',
+        address: '209 Đường 30/4, Quận Ninh Kiều, TP. Cần Thơ',
+        latitude: 10.0299,
+        longitude: 105.7706,
+        capacity: 1200,
+        contactPhone: '02928000110',
       }),
     ]);
 
@@ -662,6 +766,82 @@ async function run(): Promise<void> {
         insuranceThreshold: 1000000,
         returnFeeRate: 0.5,
         maxDistanceKm: 50,
+        isActive: true,
+        effectiveFrom: hoursAgo(24 * 30),
+        effectiveTo: null,
+      }),
+      pricingRepo.create({
+        id: IDS.ruleStdIntraRegion,
+        code: 'STD_INTRA_REGION',
+        name: 'Tiêu chuẩn Nội miền (Liên tỉnh cùng Miền)',
+        serviceType: ServiceType.STANDARD,
+        zoneScope: PricingZoneScope.INTRA_REGION,
+        baseWeightKg: 2.0,
+        baseDistanceKm: 100.0,
+        baseFee: 32000,
+        extraPerKgFee: 6000,
+        extraPerKmFee: 50,
+        insuranceRate: 0.005,
+        insuranceThreshold: 1000000,
+        returnFeeRate: 0.5,
+        maxDistanceKm: 5000,
+        isActive: true,
+        effectiveFrom: hoursAgo(24 * 30),
+        effectiveTo: null,
+      }),
+      pricingRepo.create({
+        id: IDS.ruleExpIntraRegion,
+        code: 'EXP_INTRA_REGION',
+        name: 'Hỏa tốc Nội miền (Liên tỉnh cùng Miền)',
+        serviceType: ServiceType.EXPRESS,
+        zoneScope: PricingZoneScope.INTRA_REGION,
+        baseWeightKg: 2.0,
+        baseDistanceKm: 100.0,
+        baseFee: 45000,
+        extraPerKgFee: 9000,
+        extraPerKmFee: 80,
+        insuranceRate: 0.005,
+        insuranceThreshold: 1000000,
+        returnFeeRate: 0.5,
+        maxDistanceKm: 5000,
+        isActive: true,
+        effectiveFrom: hoursAgo(24 * 30),
+        effectiveTo: null,
+      }),
+      pricingRepo.create({
+        id: IDS.ruleStdInterRegion,
+        code: 'STD_INTER_REGION',
+        name: 'Tiêu chuẩn Liên miền (Bắc - Trung - Nam)',
+        serviceType: ServiceType.STANDARD,
+        zoneScope: PricingZoneScope.INTER_REGION,
+        baseWeightKg: 2.0,
+        baseDistanceKm: 500.0,
+        baseFee: 42000,
+        extraPerKgFee: 8000,
+        extraPerKmFee: 30,
+        insuranceRate: 0.005,
+        insuranceThreshold: 1000000,
+        returnFeeRate: 0.5,
+        maxDistanceKm: 5000,
+        isActive: true,
+        effectiveFrom: hoursAgo(24 * 30),
+        effectiveTo: null,
+      }),
+      pricingRepo.create({
+        id: IDS.ruleExpInterRegion,
+        code: 'EXP_INTER_REGION',
+        name: 'Hỏa tốc Liên miền (Bắc - Trung - Nam)',
+        serviceType: ServiceType.EXPRESS,
+        zoneScope: PricingZoneScope.INTER_REGION,
+        baseWeightKg: 2.0,
+        baseDistanceKm: 500.0,
+        baseFee: 62000,
+        extraPerKgFee: 12000,
+        extraPerKmFee: 50,
+        insuranceRate: 0.005,
+        insuranceThreshold: 1000000,
+        returnFeeRate: 0.5,
+        maxDistanceKm: 5000,
         isActive: true,
         effectiveFrom: hoursAgo(24 * 30),
         effectiveTo: null,
@@ -814,6 +994,54 @@ async function run(): Promise<void> {
         zones: [IDS.zoneQuan13],
         lat: 10.775,
         lng: 106.696,
+        openShift: true,
+      },
+      {
+        id: IDS.driver10,
+        fullName: 'Nguyễn Minh Quân (Hà Nội)',
+        email: 'driver10@smartexpress.vn',
+        phone: '0922222010',
+        depotId: IDS.hubHaNoi,
+        licensePlate: '29B1-10110',
+        vehicleType: 'MOTORBIKE',
+        maxWeightKg: 50,
+        maxVolumeM3: 0.8,
+        shiftStatus: DriverShiftStatus.ONLINE_READY,
+        zones: [],
+        lat: 21.0368,
+        lng: 105.7826,
+        openShift: true,
+      },
+      {
+        id: IDS.driver11,
+        fullName: 'Trần Anh Dũng (Hà Nội)',
+        email: 'driver11@smartexpress.vn',
+        phone: '0922222011',
+        depotId: IDS.hubHaNoi,
+        licensePlate: '29C-11111',
+        vehicleType: 'VAN',
+        maxWeightKg: 400,
+        maxVolumeM3: 4.5,
+        shiftStatus: DriverShiftStatus.ONLINE_READY,
+        zones: [],
+        lat: 21.0285,
+        lng: 105.8048,
+        openShift: true,
+      },
+      {
+        id: IDS.driver12,
+        fullName: 'Lê Hoàng Nam (Đà Nẵng)',
+        email: 'driver12@smartexpress.vn',
+        phone: '0922222012',
+        depotId: IDS.hubDaNang,
+        licensePlate: '43D1-12112',
+        vehicleType: 'MOTORBIKE',
+        maxWeightKg: 50,
+        maxVolumeM3: 0.8,
+        shiftStatus: DriverShiftStatus.ONLINE_READY,
+        zones: [],
+        lat: 16.0604,
+        lng: 108.2165,
         openShift: true,
       },
     ];
@@ -974,6 +1202,7 @@ async function run(): Promise<void> {
       status: OrderStatus;
       pickupMethod?: PickupMethod;
       pickupDepotId?: string | null;
+      currentDepotId?: string | null;
       depotId?: string | null;
       pickupDriverId?: string | null;
       driverId?: string | null;
@@ -991,7 +1220,7 @@ async function run(): Promise<void> {
       deliveryAddress: string;
       deliveryLat: number;
       deliveryLng: number;
-      expectedDeliveryZoneId: string;
+      expectedDeliveryZoneId?: string | null;
       setZoneIdOnOrder?: boolean;
       itemName: string;
       weightKg: number;
@@ -1023,12 +1252,14 @@ async function run(): Promise<void> {
       }
       usedCodes.add(input.code);
 
-      const deliveryZoneId = assertPointInExpectedZone(
-        `Delivery ${input.code}`,
-        input.deliveryLat,
-        input.deliveryLng,
-        input.expectedDeliveryZoneId,
-      );
+      const deliveryZoneId = input.expectedDeliveryZoneId
+        ? assertPointInExpectedZone(
+            `Delivery ${input.code}`,
+            input.deliveryLat,
+            input.deliveryLng,
+            input.expectedDeliveryZoneId,
+          )
+        : null;
 
       let pickupLat: number | null = null;
       let pickupLng: number | null = null;
@@ -1077,15 +1308,53 @@ async function run(): Promise<void> {
             ? 'STD_INTER_ZONE'
             : pricingRuleId === IDS.ruleExpInter
               ? 'EXP_INTER_ZONE'
-              : 'STD_INTRA_CITY';
+              : pricingRuleId === IDS.ruleStdIntraRegion
+                ? 'STD_INTRA_REGION'
+                : pricingRuleId === IDS.ruleExpIntraRegion
+                  ? 'EXP_INTRA_REGION'
+                  : pricingRuleId === IDS.ruleStdInterRegion
+                    ? 'STD_INTER_REGION'
+                    : pricingRuleId === IDS.ruleExpInterRegion
+                      ? 'EXP_INTER_REGION'
+                      : 'STD_INTRA_CITY';
+
+      const resolvedPickupDepotId =
+        input.pickupDepotId !== undefined
+          ? input.pickupDepotId
+          : (input.shop?.hubId ?? IDS.hubGoVap);
+      const resolvedDepotId = input.depotId !== undefined ? input.depotId : IDS.hubGoVap;
+      const defaultCurrentDepotId = (() => {
+        if (
+          input.status === OrderStatus.AT_HUB ||
+          input.status === OrderStatus.READY_FOR_TRANSFER ||
+          input.status === OrderStatus.IN_TRANSFER
+        ) {
+          return resolvedPickupDepotId;
+        }
+        if (
+          input.status === OrderStatus.NEW ||
+          input.status === OrderStatus.ASSIGNED ||
+          input.status === OrderStatus.IN_TRANSIT ||
+          input.status === OrderStatus.DELIVERED ||
+          input.status === OrderStatus.FAILED ||
+          input.status === OrderStatus.RESCHEDULED ||
+          input.status === OrderStatus.RETURNING ||
+          input.status === OrderStatus.RETURNED
+        ) {
+          return resolvedDepotId;
+        }
+        return null;
+      })();
 
       const id = uuidv4();
       const order = orderRepo.create({
         id,
         code: input.code,
         customerId: input.shop ? input.shop.id : null,
-        pickupDepotId: input.pickupDepotId !== undefined ? input.pickupDepotId : (input.shop?.hubId ?? IDS.hubGoVap),
-        depotId: input.depotId !== undefined ? input.depotId : IDS.hubGoVap,
+        pickupDepotId: resolvedPickupDepotId,
+        currentDepotId:
+          input.currentDepotId !== undefined ? input.currentDepotId : defaultCurrentDepotId,
+        depotId: resolvedDepotId,
         pickupDriverId: input.pickupDriverId ?? null,
         driverId: input.driverId ?? null,
         dispatcherId: input.dispatcherId ?? null,
@@ -2690,10 +2959,365 @@ async function run(): Promise<void> {
       }),
     ];
 
+    // ══════════════════════════════════════════════════════════════════════════
+    // NHÓM 6: ĐƠN TOÀN QUỐC & TRUNG CHUYỂN LIÊN KHO (8 ĐƠN + 2 CHUYẾN TRANSFER)
+    // ══════════════════════════════════════════════════════════════════════════
+
+    // 6A. 2 đơn AT_HUB tại Hub Gò Vấp có đích Hà Nội / Đà Nẵng (test phân loại -> READY_FOR_TRANSFER)
+    addOrder({
+      code: 'SE-NW-SRT-01',
+      shop: SHOPS.shop1,
+      status: OrderStatus.AT_HUB,
+      pickupDepotId: IDS.hubGoVap,
+      currentDepotId: IDS.hubGoVap,
+      depotId: IDS.hubHaNoi,
+      receiverName: 'Nguyễn Minh Đức',
+      receiverPhone: '0981001001',
+      deliveryAddress: '65 Trần Thái Tông, Quận Cầu Giấy, TP. Hà Nội',
+      deliveryLat: 21.0324,
+      deliveryLng: 105.7889,
+      itemName: 'Áo khoác dạ dáng dài Hà Nội',
+      weightKg: 1.8,
+      codAmount: 780000,
+      deliveryFee: 70000,
+      serviceType: ServiceType.STANDARD,
+      pricingRuleId: IDS.ruleStdInterRegion,
+      feePayer: FeePayer.SENDER,
+      hubArrivedAt: hoursAgo(3),
+      createdAt: hoursAgo(8),
+      history: [
+        { status: OrderStatus.CREATED, note: 'Shop 1 tạo đơn liên miền TP.HCM → Hà Nội', at: hoursAgo(8) },
+        { status: OrderStatus.CONFIRMED, note: 'Đã xác nhận đơn hàng', at: hoursAgo(7) },
+        { status: OrderStatus.AT_HUB, note: 'Hàng đã nhập kho Hub 01 - Gò Vấp', at: hoursAgo(3) },
+      ],
+    });
+
+    addOrder({
+      code: 'SE-NW-SRT-02',
+      shop: SHOPS.shop2,
+      status: OrderStatus.AT_HUB,
+      pickupDepotId: IDS.hubGoVap,
+      currentDepotId: IDS.hubGoVap,
+      depotId: IDS.hubDaNang,
+      receiverName: 'Trần Thị Thu Thảo',
+      receiverPhone: '0981001002',
+      deliveryAddress: '124 Bạch Đằng, Quận Hải Châu, TP. Đà Nẵng',
+      deliveryLat: 16.0678,
+      deliveryLng: 108.2242,
+      itemName: 'Bộ serum dưỡng ẩm mùa hè',
+      weightKg: 1.2,
+      codAmount: 540000,
+      deliveryFee: 50000,
+      serviceType: ServiceType.STANDARD,
+      pricingRuleId: IDS.ruleStdInterRegion,
+      feePayer: FeePayer.RECEIVER,
+      hubArrivedAt: hoursAgo(2.5),
+      createdAt: hoursAgo(7),
+      history: [
+        { status: OrderStatus.CREATED, note: 'Shop 2 tạo đơn liên miền TP.HCM → Đà Nẵng', at: hoursAgo(7) },
+        { status: OrderStatus.CONFIRMED, note: 'Đã xác nhận đơn hàng', at: hoursAgo(6) },
+        { status: OrderStatus.AT_HUB, note: 'Hàng đã nhập kho Hub 01 - Gò Vấp', at: hoursAgo(2.5) },
+      ],
+    });
+
+    // 6B. 3 đơn READY_FOR_TRANSFER chưa xếp chuyến (2 đi Hà Nội, 1 đi Đà Nẵng) — test Tab 1 /transfers
+    addOrder({
+      code: 'SE-NW-RFT-01',
+      shop: SHOPS.shop1,
+      status: OrderStatus.READY_FOR_TRANSFER,
+      pickupDepotId: IDS.hubGoVap,
+      currentDepotId: IDS.hubGoVap,
+      depotId: IDS.hubHaNoi,
+      dispatcherId: IDS.dispatcher,
+      receiverName: 'Lê Hoàng Bách',
+      receiverPhone: '0981002001',
+      deliveryAddress: '18 Hoàng Quốc Việt, Quận Cầu Giấy, TP. Hà Nội',
+      deliveryLat: 21.0462,
+      deliveryLng: 105.7924,
+      itemName: 'Set vest công sở nam size L',
+      weightKg: 2.5,
+      codAmount: 1250000,
+      deliveryFee: 78000,
+      insuranceFee: 6000,
+      declaredValue: 1250000,
+      serviceType: ServiceType.STANDARD,
+      pricingRuleId: IDS.ruleStdInterRegion,
+      feePayer: FeePayer.SENDER,
+      hubArrivedAt: hoursAgo(6),
+      createdAt: hoursAgo(12),
+      history: [
+        { status: OrderStatus.CREATED, note: 'Shop 1 tạo đơn liên miền TP.HCM → Hà Nội', at: hoursAgo(12) },
+        { status: OrderStatus.AT_HUB, note: 'Hàng đã nhập kho Hub 01 - Gò Vấp', at: hoursAgo(6) },
+        {
+          status: OrderStatus.READY_FOR_TRANSFER,
+          note: 'Đã phân loại tại Hub 01 - Gò Vấp, chờ trung chuyển đến Hub Hà Nội - Cầu Giấy',
+          at: hoursAgo(4),
+        },
+      ],
+    });
+
+    addOrder({
+      code: 'SE-NW-RFT-02',
+      shop: SHOPS.shop4,
+      status: OrderStatus.READY_FOR_TRANSFER,
+      pickupDepotId: IDS.hubGoVap,
+      currentDepotId: IDS.hubGoVap,
+      depotId: IDS.hubHaNoi,
+      dispatcherId: IDS.dispatcher,
+      receiverName: 'Phạm Khánh Linh',
+      receiverPhone: '0981002002',
+      deliveryAddress: '215 Nguyễn Trãi, Quận Thanh Xuân, TP. Hà Nội',
+      deliveryLat: 20.9964,
+      deliveryLng: 105.8091,
+      itemName: 'Tai nghe chống ồn Bluetooth Pro',
+      weightKg: 1.0,
+      codAmount: 950000,
+      deliveryFee: 109000,
+      serviceType: ServiceType.EXPRESS,
+      pricingRuleId: IDS.ruleExpInterRegion,
+      feePayer: FeePayer.RECEIVER,
+      hubArrivedAt: hoursAgo(5.5),
+      createdAt: hoursAgo(11),
+      history: [
+        { status: OrderStatus.CREATED, note: 'Shop 4 tạo đơn hỏa tốc liên miền TP.HCM → Hà Nội', at: hoursAgo(11) },
+        { status: OrderStatus.AT_HUB, note: 'Hàng đã nhập kho Hub 01 - Gò Vấp', at: hoursAgo(5.5) },
+        {
+          status: OrderStatus.READY_FOR_TRANSFER,
+          note: 'Đã phân loại tại Hub 01 - Gò Vấp, chờ trung chuyển đến Hub Hà Nội - Cầu Giấy',
+          at: hoursAgo(3.5),
+        },
+      ],
+    });
+
+    addOrder({
+      code: 'SE-NW-RFT-03',
+      shop: SHOPS.shop3,
+      status: OrderStatus.READY_FOR_TRANSFER,
+      pickupDepotId: IDS.hubGoVap,
+      currentDepotId: IDS.hubGoVap,
+      depotId: IDS.hubDaNang,
+      dispatcherId: IDS.dispatcher,
+      receiverName: 'Đỗ Quang Hải',
+      receiverPhone: '0981002003',
+      deliveryAddress: '52 Nguyễn Chí Thanh, Quận Hải Châu, TP. Đà Nẵng',
+      deliveryLat: 16.0715,
+      deliveryLng: 108.2219,
+      itemName: 'Ấm siêu tốc giữ nhiệt 2L',
+      weightKg: 3.0,
+      codAmount: 420000,
+      deliveryFee: 58000,
+      serviceType: ServiceType.STANDARD,
+      pricingRuleId: IDS.ruleStdInterRegion,
+      feePayer: FeePayer.SENDER,
+      hubArrivedAt: hoursAgo(5),
+      createdAt: hoursAgo(10),
+      history: [
+        { status: OrderStatus.CREATED, note: 'Shop 3 tạo đơn liên miền TP.HCM → Đà Nẵng', at: hoursAgo(10) },
+        { status: OrderStatus.AT_HUB, note: 'Hàng đã nhập kho Hub 01 - Gò Vấp', at: hoursAgo(5) },
+        {
+          status: OrderStatus.READY_FOR_TRANSFER,
+          note: 'Đã phân loại tại Hub 01 - Gò Vấp, chờ trung chuyển đến Hub Đà Nẵng - Hải Châu',
+          at: hoursAgo(3),
+        },
+      ],
+    });
+
+    // 6C. 2 đơn IN_TRANSFER nằm trên chuyến xe tải đang chạy TRF-20261207-HN01 (test Xác nhận nhập kho đích)
+    const ordInTransfer1 = addOrder({
+      code: 'SE-NW-ITR-01',
+      shop: SHOPS.shop1,
+      status: OrderStatus.IN_TRANSFER,
+      pickupDepotId: IDS.hubGoVap,
+      currentDepotId: IDS.hubGoVap,
+      depotId: IDS.hubHaNoi,
+      dispatcherId: IDS.dispatcher,
+      receiverName: 'Vũ Thị Minh Nguyệt',
+      receiverPhone: '0981003001',
+      deliveryAddress: '45 Kim Mã, Quận Ba Đình, TP. Hà Nội',
+      deliveryLat: 21.0315,
+      deliveryLng: 105.8185,
+      itemName: 'Đầm dự tiệc lụa cao cấp',
+      weightKg: 1.5,
+      codAmount: 1450000,
+      deliveryFee: 70000,
+      insuranceFee: 7000,
+      declaredValue: 1450000,
+      serviceType: ServiceType.STANDARD,
+      pricingRuleId: IDS.ruleStdInterRegion,
+      feePayer: FeePayer.SENDER,
+      hubArrivedAt: hoursAgo(22),
+      createdAt: hoursAgo(28),
+      history: [
+        { status: OrderStatus.CREATED, note: 'Shop 1 tạo đơn liên miền TP.HCM → Hà Nội', at: hoursAgo(28) },
+        { status: OrderStatus.AT_HUB, note: 'Hàng đã nhập kho Hub 01 - Gò Vấp', at: hoursAgo(22) },
+        {
+          status: OrderStatus.READY_FOR_TRANSFER,
+          note: 'Đã phân loại tại Hub 01 - Gò Vấp, chờ trung chuyển đến Hub Hà Nội - Cầu Giấy',
+          at: hoursAgo(20),
+        },
+        {
+          status: OrderStatus.IN_TRANSFER,
+          note: 'Đang trung chuyển từ Hub 01 - Gò Vấp đến Hub Hà Nội - Cầu Giấy - Xe 51C-889.12 (TRF-20261207-HN01)',
+          at: hoursAgo(16),
+        },
+      ],
+    });
+
+    const ordInTransfer2 = addOrder({
+      code: 'SE-NW-ITR-02',
+      shop: SHOPS.shop4,
+      status: OrderStatus.IN_TRANSFER,
+      pickupDepotId: IDS.hubGoVap,
+      currentDepotId: IDS.hubGoVap,
+      depotId: IDS.hubHaNoi,
+      dispatcherId: IDS.dispatcher,
+      receiverName: 'Hoàng Gia Bảo',
+      receiverPhone: '0981003002',
+      deliveryAddress: '89 Cầu Giấy, Quận Cầu Giấy, TP. Hà Nội',
+      deliveryLat: 21.0318,
+      deliveryLng: 105.7988,
+      itemName: 'Bàn phím cơ không dây 87 phím',
+      weightKg: 2.2,
+      codAmount: 1890000,
+      deliveryFee: 78000,
+      insuranceFee: 9000,
+      declaredValue: 1890000,
+      serviceType: ServiceType.STANDARD,
+      pricingRuleId: IDS.ruleStdInterRegion,
+      feePayer: FeePayer.RECEIVER,
+      hubArrivedAt: hoursAgo(21),
+      createdAt: hoursAgo(27),
+      history: [
+        { status: OrderStatus.CREATED, note: 'Shop 4 tạo đơn liên miền TP.HCM → Hà Nội', at: hoursAgo(27) },
+        { status: OrderStatus.AT_HUB, note: 'Hàng đã nhập kho Hub 01 - Gò Vấp', at: hoursAgo(21) },
+        {
+          status: OrderStatus.READY_FOR_TRANSFER,
+          note: 'Đã phân loại tại Hub 01 - Gò Vấp, chờ trung chuyển đến Hub Hà Nội - Cầu Giấy',
+          at: hoursAgo(19),
+        },
+        {
+          status: OrderStatus.IN_TRANSFER,
+          note: 'Đang trung chuyển từ Hub 01 - Gò Vấp đến Hub Hà Nội - Cầu Giấy - Xe 51C-889.12 (TRF-20261207-HN01)',
+          at: hoursAgo(16),
+        },
+      ],
+    });
+
+    // 6D. 1 đơn đã trung chuyển đến Hub Hà Nội (ARRIVED -> AT_HUB -> NEW), sẵn sàng chạy VRP tại Hub Hà Nội
+    const ordArrivedHn = addOrder({
+      code: 'SE-NW-ARR-01',
+      shop: SHOPS.shop1,
+      status: OrderStatus.NEW,
+      pickupDepotId: IDS.hubGoVap,
+      currentDepotId: IDS.hubHaNoi,
+      depotId: IDS.hubHaNoi,
+      dispatcherId: IDS.dispatcher,
+      receiverName: 'Bùi Phương Thảo',
+      receiverPhone: '0981004001',
+      deliveryAddress: '102 Xuân Thủy, Quận Cầu Giấy, TP. Hà Nội',
+      deliveryLat: 21.0365,
+      deliveryLng: 105.7845,
+      itemName: 'Áo len cashmere cao cấp',
+      weightKg: 1.3,
+      codAmount: 650000,
+      deliveryFee: 70000,
+      serviceType: ServiceType.STANDARD,
+      pricingRuleId: IDS.ruleStdInterRegion,
+      feePayer: FeePayer.SENDER,
+      hubArrivedAt: hoursAgo(4),
+      createdAt: hoursAgo(48),
+      history: [
+        { status: OrderStatus.CREATED, note: 'Shop 1 tạo đơn liên miền TP.HCM → Hà Nội', at: hoursAgo(48) },
+        { status: OrderStatus.AT_HUB, note: 'Hàng đã nhập kho Hub 01 - Gò Vấp', at: hoursAgo(42) },
+        {
+          status: OrderStatus.READY_FOR_TRANSFER,
+          note: 'Đã phân loại tại Hub 01 - Gò Vấp, chờ trung chuyển đến Hub Hà Nội - Cầu Giấy',
+          at: hoursAgo(40),
+        },
+        {
+          status: OrderStatus.IN_TRANSFER,
+          note: 'Đang trung chuyển từ Hub 01 - Gò Vấp đến Hub Hà Nội - Cầu Giấy - Xe 29C-778.99 (TRF-20261206-HN00)',
+          at: hoursAgo(36),
+        },
+        {
+          status: OrderStatus.AT_HUB,
+          note: 'Đã đến Hub Hà Nội - Cầu Giấy (nhập kho đích từ chuyến TRF-20261206-HN00)',
+          at: hoursAgo(4),
+        },
+        {
+          status: OrderStatus.NEW,
+          note: 'Đã phân loại tại Hub Hà Nội - Cầu Giấy — sẵn sàng tối ưu tuyến giao hàng (VRP)',
+          at: hoursAgo(3),
+        },
+      ],
+    });
+
     // Save all Orders, Histories, and PickupTasks
     await orderRepo.save(allOrdersToSave);
     await historyRepo.save(allHistoriesToSave);
     await pickupRepo.save(allPickupsToSave);
+
+    // Save 2 demo Hub Transfers (1 IN_TRANSIT + 1 ARRIVED)
+    const trfInTransit = transferRepo.create({
+      id: uuidv4(),
+      code: 'TRF-20261207-HN01',
+      fromDepotId: IDS.hubGoVap,
+      toDepotId: IDS.hubHaNoi,
+      direction: HubTransferDirection.FORWARD,
+      vehiclePlate: '51C-889.12',
+      driverName: 'Lê Minh Trường',
+      driverPhone: '0909888112',
+      status: HubTransferStatus.IN_TRANSIT,
+      note: 'Chuyến xe tải tuyến Bắc - Nam (TP.HCM → Hà Nội), niêm phong chì #BN-2026',
+      departedAt: hoursAgo(16),
+      arrivedAt: null,
+      createdBy: IDS.dispatcher,
+      createdAt: hoursAgo(18),
+      updatedAt: hoursAgo(16),
+    });
+
+    const trfArrived = transferRepo.create({
+      id: uuidv4(),
+      code: 'TRF-20261206-HN00',
+      fromDepotId: IDS.hubGoVap,
+      toDepotId: IDS.hubHaNoi,
+      direction: HubTransferDirection.FORWARD,
+      vehiclePlate: '29C-778.99',
+      driverName: 'Nguyễn Hữu Thắng',
+      driverPhone: '0909777223',
+      status: HubTransferStatus.ARRIVED,
+      note: 'Chuyến đêm Bắc - Nam đã cập bến đầy đủ kiện tại Hub Hà Nội',
+      departedAt: hoursAgo(36),
+      arrivedAt: hoursAgo(4),
+      createdBy: IDS.dispatcher,
+      createdAt: hoursAgo(38),
+      updatedAt: hoursAgo(4),
+    });
+
+    await transferRepo.save([trfInTransit, trfArrived]);
+    await transferItemRepo.save([
+      transferItemRepo.create({
+        id: uuidv4(),
+        transferId: trfInTransit.id,
+        orderId: ordInTransfer1.id,
+        activeOrderId: ordInTransfer1.id,
+        createdAt: hoursAgo(18),
+      }),
+      transferItemRepo.create({
+        id: uuidv4(),
+        transferId: trfInTransit.id,
+        orderId: ordInTransfer2.id,
+        activeOrderId: ordInTransfer2.id,
+        createdAt: hoursAgo(18),
+      }),
+      transferItemRepo.create({
+        id: uuidv4(),
+        transferId: trfArrived.id,
+        orderId: ordArrivedHn.id,
+        activeOrderId: null, // ARRIVED -> cleared active_order_id
+        createdAt: hoursAgo(38),
+      }),
+    ]);
 
     // ── 3. Save Routes, Stops, PODs, Closed Shifts ────────────────────────────
 

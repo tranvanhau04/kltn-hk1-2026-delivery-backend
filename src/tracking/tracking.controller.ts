@@ -6,9 +6,12 @@ import {
   Param,
   HttpException,
   HttpStatus,
+  Inject,
   Optional,
   ForbiddenException,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In, Not } from 'typeorm';
 import { TrackingLog } from '../entities/tracking-log.entity';
@@ -22,15 +25,8 @@ import { S3Service } from '../s3/s3.service';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { UpdateLocationDto } from './dto/update-location.dto';
 import { v4 as uuidv4 } from 'uuid';
-
-interface LocationDto {
-  driverId: string;
-  lat: number;
-  lng: number;
-  speed?: number;
-  heading?: number;
-}
 
 @Controller()
 @Roles(UserRole.ADMIN, UserRole.DISPATCHER, UserRole.DRIVER)
@@ -47,6 +43,9 @@ export class TrackingController {
     private readonly podRepo?: Repository<ProofOfDelivery>,
     @Optional()
     private readonly s3Service?: S3Service,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
 
   /**
@@ -202,7 +201,7 @@ export class TrackingController {
    */
   @Post('driver/location')
   @Roles(UserRole.DRIVER, UserRole.ADMIN, UserRole.DISPATCHER)
-  async postLocation(@Body() dto: LocationDto, @CurrentUser() user: JwtPayload) {
+  async postLocation(@Body() dto: UpdateLocationDto, @CurrentUser() user: JwtPayload) {
     if (user?.role === UserRole.DRIVER && user.sub !== dto.driverId) {
       throw new ForbiddenException('Bạn chỉ có thể cập nhật vị trí của chính mình');
     }
@@ -442,6 +441,7 @@ export class TrackingController {
 
     driver.currentShiftStatus = 'OFFLINE';
     await this.driverRepo.save(driver);
+    await this.cacheManager?.del('dashboard_stats').catch(() => undefined);
 
     return { success: true };
   }
@@ -461,8 +461,11 @@ export class TrackingController {
       throw new HttpException('Driver not found', HttpStatus.NOT_FOUND);
     }
 
-    driver.currentShiftStatus = 'ONLINE_READY';
-    await this.driverRepo.save(driver);
+    if (driver.currentShiftStatus !== 'BUSY') {
+      driver.currentShiftStatus = 'ONLINE_READY';
+      await this.driverRepo.save(driver);
+    }
+    await this.cacheManager?.del('dashboard_stats').catch(() => undefined);
 
     return { success: true };
   }

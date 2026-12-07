@@ -195,8 +195,9 @@ describe('Phase 2 – Pricing Engine, Customer Orders & Public Tracking (Live In
       expect(body.isFallbackDistance).toBe(false);
     });
 
-    it('rejects out-of-service-area (> 50 km), NoRoute (422), and logs explicit fallback on OSRM timeout', async () => {
-      await request(app.getHttpServer())
+    it('supports nationwide INTER_REGION pricing (HCMC -> Hanoi without OSRM), rejects NoRoute (422), and logs explicit fallback on OSRM timeout', async () => {
+      mockOsrmStrategy.fetchRouteDistanceWithStatus.mockClear();
+      const nationwideRes = await request(app.getHttpServer())
         .post('/api/pricing/estimate')
         .send({
           pickupLatitude: 10.822205,
@@ -205,7 +206,14 @@ describe('Phase 2 – Pricing Engine, Customer Orders & Public Tracking (Live In
           deliveryLongitude: 105.8542,
           weightKg: 1,
         })
-        .expect(400);
+        .expect(200);
+      const nw = nationwideRes.body as PricingEstimateResult;
+      expect(nw.zoneScope).toBe('INTER_REGION');
+      expect(nw.routeScope).toBe('INTER_REGION');
+      expect(nw.requiresTransfer).toBe(true);
+      expect(nw.distanceSource).toBe('HAVERSINE_NATIONWIDE');
+      expect(nw.isFallbackDistance).toBe(false);
+      expect(mockOsrmStrategy.fetchRouteDistanceWithStatus).not.toHaveBeenCalled();
 
       mockOsrmStrategy.fetchRouteDistanceWithStatus.mockResolvedValueOnce({
         status: 'NO_ROUTE',
@@ -410,11 +418,18 @@ describe('Phase 2 – Pricing Engine, Customer Orders & Public Tracking (Live In
       orderA2Id = o2.id;
       createdOrderIds.push(orderA2Id);
 
+      // Duplicate-click guard: identical payload within 10s must be blocked with 409 Conflict
+      await request(app.getHttpServer())
+        .post('/api/customer/orders')
+        .set('Authorization', `Bearer ${tokenA}`)
+        .send(baseOrderPayload)
+        .expect(409);
+
       const o3 = (
         await request(app.getHttpServer())
           .post('/api/customer/orders')
           .set('Authorization', `Bearer ${tokenA}`)
-          .send(baseOrderPayload)
+          .send({ ...baseOrderPayload, itemName: 'Áo khoác mẫu 2' })
           .expect(201)
       ).body as CustomerOrderResponse;
       orderA3Id = o3.id;

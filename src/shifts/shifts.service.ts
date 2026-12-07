@@ -110,52 +110,85 @@ export class ShiftsService {
    * Idempotent: if an OPEN shift already exists, returns it with HTTP 200.
    */
   async openShift(dto: OpenShiftDto, user: JwtPayload) {
-    const driver = await this.resolveDriver(user);
+    const preDriver = await this.resolveDriver(user);
 
-    // Check for an already-open shift (idempotency)
-    const existingShift = await this.shiftRepo.findOne({
-      where: { driverId: driver.userId, status: ShiftStatus.OPEN },
+    const result = await this.dataSource.transaction(async (manager) => {
+      // Lock Driver row first (pessimistic_write) to serialize concurrent openShift calls
+      // and prevent creating 2 parallel OPEN shifts or clobbering a BUSY driver status.
+      const lockedDriver =
+        (await manager.findOne(Driver, {
+          where: { userId: preDriver.userId },
+          lock: { mode: 'pessimistic_write' },
+        })) ?? preDriver;
+
+      const existingShift = await manager.findOne(Shift, {
+        where: { driverId: preDriver.userId, status: ShiftStatus.OPEN },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      const isDriverBusy = lockedDriver.currentShiftStatus === String(DriverShiftStatus.BUSY);
+
+      if (existingShift) {
+        // NEVER downgrade a BUSY driver (actively delivering a route) back to ONLINE_READY
+        if (!isDriverBusy) {
+          await manager.update(
+            Driver,
+            { userId: preDriver.userId },
+            { currentShiftStatus: DriverShiftStatus.ONLINE_READY },
+          );
+        }
+
+        this.logger.log(
+          `Driver ${preDriver.userId} already has an open shift: ${existingShift.id}`,
+        );
+        return {
+          created: false,
+          shift: existingShift,
+        };
+      }
+
+      // Create new shift
+      const shift = this.shiftRepo.create({
+        driverId: preDriver.userId,
+        startTime: new Date(),
+        status: ShiftStatus.OPEN,
+        startingCashCod: dto.startingCash ?? 0,
+        currentLatitude: dto.latitude ?? null,
+        currentLongitude: dto.longitude ?? null,
+      });
+
+      const saved = await manager.save(Shift, shift);
+
+      // Update driver status → ONLINE_READY (unless already BUSY on an active route)
+      if (!isDriverBusy) {
+        await manager.update(
+          Driver,
+          { userId: preDriver.userId },
+          { currentShiftStatus: DriverShiftStatus.ONLINE_READY },
+        );
+      }
+
+      this.logger.log(`Driver ${preDriver.userId} opened shift ${saved.id}`);
+      return {
+        created: true,
+        shift: saved,
+      };
     });
 
-    if (existingShift) {
-      await this.driverRepo.update(
-        { userId: driver.userId },
-        { currentShiftStatus: DriverShiftStatus.ONLINE_READY },
-      );
+    await this.cacheManager?.del('dashboard_stats').catch(() => undefined);
 
-      this.logger.log(`Driver ${driver.userId} already has an open shift: ${existingShift.id}`);
+    if (!result.created) {
       return {
         success: true,
         message: 'Ca làm việc hiện đang mở (đã tồn tại)',
-        shift: this.formatShift(existingShift),
+        shift: this.formatShift(result.shift),
       };
     }
-
-    // Create new shift
-    const shift = this.shiftRepo.create({
-      driverId: driver.userId,
-      startTime: new Date(),
-      status: ShiftStatus.OPEN,
-      startingCashCod: dto.startingCash ?? 0,
-      currentLatitude: dto.latitude ?? null,
-      currentLongitude: dto.longitude ?? null,
-    });
-
-    const saved = await this.shiftRepo.save(shift);
-
-    // Update driver status → ONLINE_READY
-    await this.driverRepo.update(
-      { userId: driver.userId },
-      { currentShiftStatus: DriverShiftStatus.ONLINE_READY },
-    );
-
-    this.logger.log(`Driver ${driver.userId} opened shift ${saved.id}`);
-    await this.cacheManager?.del('dashboard_stats').catch(() => undefined);
 
     return {
       success: true,
       message: 'Ca làm việc đã mở thành công',
-      shift: this.formatShift(saved),
+      shift: this.formatShift(result.shift),
     };
   }
 

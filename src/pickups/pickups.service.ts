@@ -16,6 +16,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { Order, OrderStatus, PickupMethod } from '../entities/order.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { PickupTask, PickupTaskStatus } from '../entities/pickup-task.entity';
+import { HubTransferItem } from '../entities/hub-transfer-item.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { Depot } from '../entities/depot.entity';
 import { User, UserStatus } from '../entities/user.entity';
@@ -396,7 +397,10 @@ export class PickupsService {
     }
 
     if (hubId) {
-      qb.andWhere('(order.pickupDepotId = :hubId OR order.depotId = :hubId)', { hubId });
+      qb.andWhere(
+        '(order.pickupDepotId = :hubId OR (order.pickupDepotId IS NULL AND order.depotId = :hubId))',
+        { hubId },
+      );
     }
 
     if (search?.trim()) {
@@ -771,6 +775,16 @@ export class PickupsService {
       if (existingActive) {
         throw new ConflictException(
           `Đơn hàng ${order.code} đã có nhiệm vụ lấy hàng đang hoạt động (${existingActive.status})`,
+        );
+      }
+
+      // Guard against order currently in an active hub transfer
+      const existingActiveTransfer = await queryRunner.manager.findOne(HubTransferItem, {
+        where: { activeOrderId: order.id },
+      });
+      if (existingActiveTransfer) {
+        throw new ConflictException(
+          `Đơn hàng ${order.code} đang nằm trong chuyến trung chuyển liên kho hoạt động, không thể phân công lấy hàng`,
         );
       }
 
@@ -1216,6 +1230,20 @@ export class PickupsService {
   ) {
     const validatedPhotoUrl =
       !file && dto.pickupPhotoUrl?.trim() ? this.validatePickupPhotoUrl(dto.pickupPhotoUrl) : null;
+
+    // Pre-verify task existence, driver ownership, and status BEFORE uploading file to S3
+    const precheckTask = await this.pickupTaskRepo.findOne({ where: { id } });
+    if (!precheckTask) {
+      throw new NotFoundException(`Không tìm thấy nhiệm vụ lấy hàng với id=${id}`);
+    }
+    if (precheckTask.driverId !== driverUserId) {
+      throw new ForbiddenException('Bạn không được phân công nhiệm vụ lấy hàng này');
+    }
+    if (precheckTask.status !== PickupTaskStatus.PICKING_UP) {
+      throw new ConflictException(
+        `Chỉ có thể xác nhận đã lấy hàng khi nhiệm vụ ở trạng thái PICKING_UP (hiện tại: ${precheckTask.status})`,
+      );
+    }
 
     let uploadedKey: string | null = null;
     if (file) {
@@ -2533,6 +2561,19 @@ export class PickupsService {
         );
       }
 
+      // 3b. Guard against orders in an active hub transfer
+      if (typeof queryRunner.manager.find === 'function') {
+        const activeTransfers = await queryRunner.manager.find(HubTransferItem, {
+          where: { activeOrderId: In(sortedOrderIds) },
+        });
+        if (activeTransfers.length > 0) {
+          const conflictOrder = orderMap.get(activeTransfers[0].orderId);
+          throw new ConflictException(
+            `Đơn ${conflictOrder?.code ?? activeTransfers[0].orderId} đang nằm trong chuyến trung chuyển liên kho hoạt động`,
+          );
+        }
+      }
+
       // 4. Canonical Lock Order Step B: Lock all Drivers sorted ASC (without outer joins)
       const lockedDrivers = await queryRunner.manager
         .createQueryBuilder(Driver, 'driver')
@@ -2723,9 +2764,49 @@ export class PickupsService {
         });
       }
 
-      await queryRunner.manager.save(PickupTask, tasksToSave);
-      await queryRunner.manager.save(Order, ordersToSave);
-      await queryRunner.manager.save(OrderStatusHistory, historiesToSave);
+      if (
+        typeof queryRunner.manager.insert === 'function' &&
+        typeof queryRunner.manager.update === 'function'
+      ) {
+        if (tasksToSave.length > 0) {
+          await queryRunner.manager.insert(PickupTask, tasksToSave);
+        }
+        // Bulk update orders grouped by (pickupDriverId, pickupDepotId) to avoid N individual UPDATEs
+        const orderUpdateGroups = new Map<
+          string,
+          { driverId: string | null; hubId: string | null; ids: string[] }
+        >();
+        for (const ord of ordersToSave) {
+          const key = `${ord.pickupDriverId ?? ''}:${ord.pickupDepotId ?? ''}`;
+          const grp = orderUpdateGroups.get(key) ?? {
+            driverId: ord.pickupDriverId ?? null,
+            hubId: ord.pickupDepotId ?? null,
+            ids: [],
+          };
+          grp.ids.push(ord.id);
+          orderUpdateGroups.set(key, grp);
+        }
+        for (const grp of orderUpdateGroups.values()) {
+          await queryRunner.manager.update(
+            Order,
+            { id: In(grp.ids) },
+            {
+              status: OrderStatus.PICKUP_ASSIGNED,
+              pickupDriverId: grp.driverId,
+              pickupDepotId: grp.hubId,
+              dispatcherId: user.sub,
+              updatedAt: now,
+            },
+          );
+        }
+        if (historiesToSave.length > 0) {
+          await queryRunner.manager.insert(OrderStatusHistory, historiesToSave);
+        }
+      } else {
+        await queryRunner.manager.save(PickupTask, tasksToSave);
+        await queryRunner.manager.save(Order, ordersToSave);
+        await queryRunner.manager.save(OrderStatusHistory, historiesToSave);
+      }
 
       await queryRunner.commitTransaction();
       await this.invalidateDashboardCache();

@@ -1,8 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { CircuitBreaker, CircuitState } from '../common/resilience/circuit-breaker';
 
 const NOMINATIM_BASE = 'https://nominatim.openstreetmap.org';
 const USER_AGENT = 'IUH-SmartExpress-KLTN/1.0 (contact@iuh.edu.vn)';
-const REQUEST_TIMEOUT_MS = 5000;
+const REQUEST_TIMEOUT_MS = 4000;
 
 export interface GeocodedResult {
   latitude: number;
@@ -19,6 +20,11 @@ export interface ReverseGeocodedResult {
 @Injectable()
 export class GeocodingService {
   private readonly logger = new Logger(GeocodingService.name);
+  private readonly circuitBreaker = new CircuitBreaker({
+    name: 'Nominatim',
+    failureThreshold: 3,
+    cooldownMs: 30_000,
+  });
 
   /**
    * Forward geocode an address using Nominatim.
@@ -30,6 +36,15 @@ export class GeocodingService {
     fallbackLat: number,
     fallbackLng: number,
   ): Promise<GeocodedResult> {
+    if (this.circuitBreaker.getState() === CircuitState.OPEN) {
+      this.logger.warn(`Nominatim circuit breaker OPEN — skipping geocode for "${address}"`);
+      return {
+        latitude: fallbackLat,
+        longitude: fallbackLng,
+        isGeocoded: false,
+      };
+    }
+
     const url = `${NOMINATIM_BASE}/search?format=json&q=${encodeURIComponent(address)}&limit=1&countrycodes=vn`;
 
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -37,20 +52,23 @@ export class GeocodingService {
         const res = await this.fetchWithTimeout(url, USER_AGENT);
 
         if (res.status === 429) {
-          this.logger.warn(`Nominatim rate-limited (attempt ${attempt}), backing off 1s`);
-          await this.delay(1000);
+          this.circuitBreaker.recordFailure();
+          this.logger.warn(`Nominatim rate-limited (attempt ${attempt}), backing off 500ms`);
+          if (attempt === 1) await this.delay(500);
           continue;
         }
 
         if (!res.ok) {
+          this.circuitBreaker.recordFailure();
           this.logger.warn(`Nominatim HTTP ${res.status} on attempt ${attempt}`);
           if (attempt === 1) {
-            await this.delay(500);
+            await this.delay(300);
             continue;
           }
           break;
         }
 
+        this.circuitBreaker.recordSuccess();
         const data = (await res.json()) as Array<{
           lat: string;
           lon: string;
@@ -69,8 +87,9 @@ export class GeocodingService {
         this.logger.warn(`Nominatim returned no results for: "${address}"`);
         break;
       } catch (err) {
+        this.circuitBreaker.recordFailure();
         this.logger.warn(`Nominatim fetch error on attempt ${attempt}: ${String(err)}`);
-        if (attempt === 1) await this.delay(500);
+        if (attempt === 1) await this.delay(300);
       }
     }
 

@@ -20,6 +20,9 @@ export interface PublicTrackingResponse {
   itemName: string | null;
   weightKg: number;
   returnReason: string | null;
+  pickupDepotName: string | null;
+  currentDepotName: string | null;
+  deliveryDepotName: string | null;
   sender: {
     name: string | null;
     area: string | null;
@@ -58,6 +61,14 @@ const PUBLIC_STATUS_META: Record<string, { label: string; description: string }>
   [OrderStatus.AT_HUB]: {
     label: 'Đã nhập kho bưu cục',
     description: 'Kiện hàng đã nhập kho bưu cục và đang được phân loại.',
+  },
+  [OrderStatus.READY_FOR_TRANSFER]: {
+    label: 'Chờ trung chuyển liên kho',
+    description: 'Kiện hàng đã phân loại xong và đang chờ xếp xe trung chuyển đến kho đích.',
+  },
+  [OrderStatus.IN_TRANSFER]: {
+    label: 'Đang trung chuyển liên kho',
+    description: 'Kiện hàng đang trên chuyến xe trung chuyển liên kho đến bưu cục giao.',
   },
   [OrderStatus.NEW]: {
     label: 'Sẵn sàng giao hàng',
@@ -151,7 +162,11 @@ export class PublicTrackingService {
     );
   }
 
-  private getStatusProgressRank(status: string): number {
+  private getStatusProgressRank(history: Pick<OrderStatusHistory, 'status' | 'note'>): number {
+    // Distinguish destination-hub arrival AT_HUB from origin-hub intake AT_HUB within the same second
+    if (history.status === (OrderStatus.AT_HUB as string) && history.note?.includes('Đã đến')) {
+      return 9;
+    }
     const rankMap: Record<string, number> = {
       [OrderStatus.CREATED]: 1,
       [OrderStatus.CONFIRMED]: 2,
@@ -159,17 +174,19 @@ export class PublicTrackingService {
       [OrderStatus.PICKING_UP]: 4,
       [OrderStatus.PICKED_UP]: 5,
       [OrderStatus.AT_HUB]: 6,
-      [OrderStatus.NEW]: 7,
-      [OrderStatus.ASSIGNED]: 8,
-      [OrderStatus.IN_TRANSIT]: 9,
-      [OrderStatus.RESCHEDULED]: 10,
-      [OrderStatus.DELIVERED]: 11,
-      [OrderStatus.FAILED]: 11,
-      [OrderStatus.RETURNING]: 12,
-      [OrderStatus.RETURNED]: 13,
-      [OrderStatus.CANCELLED]: 14,
+      [OrderStatus.READY_FOR_TRANSFER]: 7,
+      [OrderStatus.IN_TRANSFER]: 8,
+      [OrderStatus.NEW]: 10,
+      [OrderStatus.ASSIGNED]: 11,
+      [OrderStatus.IN_TRANSIT]: 12,
+      [OrderStatus.RESCHEDULED]: 13,
+      [OrderStatus.DELIVERED]: 14,
+      [OrderStatus.FAILED]: 14,
+      [OrderStatus.RETURNING]: 15,
+      [OrderStatus.RETURNED]: 16,
+      [OrderStatus.CANCELLED]: 17,
     };
-    return rankMap[status] ?? 99;
+    return rankMap[history.status] ?? 99;
   }
 
   async trackByOrderCode(orderCode: string): Promise<PublicTrackingResponse> {
@@ -180,6 +197,7 @@ export class PublicTrackingService {
 
     const order = await this.orderRepo.findOne({
       where: { code: normalizedCode },
+      relations: ['pickupDepot', 'currentDepot', 'depot'],
     });
 
     if (!order) {
@@ -195,7 +213,7 @@ export class PublicTrackingService {
       const secA = Math.floor(new Date(a.createdAt).getTime() / 1000);
       const secB = Math.floor(new Date(b.createdAt).getTime() / 1000);
       if (secA !== secB) return secA - secB;
-      const rankDiff = this.getStatusProgressRank(a.status) - this.getStatusProgressRank(b.status);
+      const rankDiff = this.getStatusProgressRank(a) - this.getStatusProgressRank(b);
       if (rankDiff !== 0) return rankDiff;
       const msDiff = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
       if (msDiff !== 0) return msDiff;
@@ -215,6 +233,9 @@ export class PublicTrackingService {
       itemName: order.itemName ?? null,
       weightKg: Number(order.weightKg),
       returnReason: isReturnState ? (order.returnReason ?? null) : null,
+      pickupDepotName: order.pickupDepot?.name ?? null,
+      currentDepotName: order.currentDepot?.name ?? null,
+      deliveryDepotName: order.depot?.name ?? null,
       sender: {
         name: this.maskName(order.senderName),
         area: this.extractPublicArea(order.pickupAddress),
@@ -228,10 +249,14 @@ export class PublicTrackingService {
       updatedAt: order.updatedAt,
       timeline: histories.map((h) => {
         const meta = this.getStatusMeta(h.status);
+        const isTransferMilestone =
+          h.status === (OrderStatus.READY_FOR_TRANSFER as string) ||
+          h.status === (OrderStatus.IN_TRANSFER as string) ||
+          (h.status === (OrderStatus.AT_HUB as string) && Boolean(h.note?.includes('Đã đến')));
         return {
           status: h.status,
           statusLabel: meta.label,
-          description: meta.description,
+          description: isTransferMilestone && h.note ? h.note : meta.description,
           timestamp: h.createdAt,
         };
       }),

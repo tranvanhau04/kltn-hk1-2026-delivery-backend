@@ -13,10 +13,12 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
+import { Throttle } from '@nestjs/throttler';
 import { VrpService } from './vrp.service';
 import type { VrpSolutionResult } from './vrp.service';
 import { RoutesService } from '../routes/routes.service';
-import type { ConfirmRoutesDto, QueryRoutesDto } from '../routes/routes.service';
+import { ConfirmRoutesDto, QueryRoutesDto } from '../routes/dto/confirm-routes.dto';
+import { OptimizeVrpDto } from './dto/optimize-vrp.dto';
 import { Order, OrderStatus } from '../entities/order.entity';
 import { Driver } from '../entities/driver.entity';
 import { Depot } from '../entities/depot.entity';
@@ -25,13 +27,6 @@ import { ZoneDriver } from '../entities/zone-driver.entity';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
-
-interface OptimizeDto {
-  depotId?: string;
-  orderIds?: string[];
-  driverIds?: string[];
-  zoneId?: string;
-}
 
 /**
  * VRP Controller — exposes the VRP optimization + confirmation workflow.
@@ -64,10 +59,11 @@ export class VrpController {
    * Requires: DISPATCHER or ADMIN role.
    */
   @Post('optimize')
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   @Roles(UserRole.DISPATCHER, UserRole.ADMIN)
   async optimize(
-    @Body() dto: OptimizeDto,
+    @Body() dto: OptimizeVrpDto,
     @CurrentUser() user: JwtPayload,
   ): Promise<VrpSolutionResult> {
     if (!dto.depotId) {
@@ -80,21 +76,24 @@ export class VrpController {
       throw new BadRequestException(`Không tìm thấy Hub với ID: ${dto.depotId}`);
     }
 
-    // Geographical Clustering: Filter / group unassigned orders (NEW & RESCHEDULED) by zone/district
-    const orderWhere: Record<string, any> = {
-      status: In([OrderStatus.NEW, OrderStatus.RESCHEDULED]),
-    };
-    if (depot?.id && !dto.orderIds?.length) {
-      orderWhere.depotId = depot.id;
-    }
+    // Physical Hub + Status filter: orders must be NEW/RESCHEDULED AND physically present at this depot
+    const orderQb = this.orderRepo
+      .createQueryBuilder('order')
+      .where('order.status IN (:...statuses)', {
+        statuses: [OrderStatus.NEW, OrderStatus.RESCHEDULED],
+      })
+      .andWhere('COALESCE(order.current_depot_id, order.depot_id) = :depotId', {
+        depotId: depot.id,
+      });
+
     if (dto.orderIds?.length) {
-      orderWhere.id = In(dto.orderIds);
+      orderQb.andWhere('order.id IN (:...orderIds)', { orderIds: dto.orderIds });
     }
     if (dto.zoneId) {
-      orderWhere.zoneId = dto.zoneId;
+      orderQb.andWhere('order.zone_id = :zoneId', { zoneId: dto.zoneId });
     }
 
-    const orders = await this.orderRepo.find({ where: orderWhere });
+    const orders = await orderQb.getMany();
 
     // Determine target zone for geographical clustering and driver availability
     const targetZoneId = dto.zoneId;

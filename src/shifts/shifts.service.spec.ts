@@ -242,6 +242,23 @@ describe('ShiftsService', () => {
         expect.objectContaining({ startingCashCod: 200000 }),
       );
     });
+
+    it('should NOT overwrite a BUSY driver status back to ONLINE_READY when openShift is re-called', async () => {
+      const busyDriver = makeMockDriver();
+      busyDriver.currentShiftStatus = DriverShiftStatus.BUSY;
+      const existingShift = makeMockShift();
+
+      mockDriverRepo.findOne.mockResolvedValueOnce(busyDriver);
+      mockEntityManager.findOne
+        .mockResolvedValueOnce(busyDriver)
+        .mockResolvedValueOnce(existingShift);
+
+      const result = await service.openShift({}, makeDriverJwt());
+
+      expect(result.success).toBe(true);
+      expect(result.shift.id).toBe(existingShift.id);
+      expect(mockEntityManager.update).not.toHaveBeenCalled();
+    });
   });
 
   // ─── closeShift() ─────────────────────────────────────────────────────────────

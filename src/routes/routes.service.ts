@@ -4,47 +4,34 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  Inject,
   Optional,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository, In } from 'typeorm';
 import * as crypto from 'crypto';
 import { Route } from '../entities/route.entity';
 import { Stop } from '../entities/stop.entity';
 import { Order, OrderStatus } from '../entities/order.entity';
-import { Driver } from '../entities/driver.entity';
+import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { Depot } from '../entities/depot.entity';
 import { User } from '../entities/user.entity';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
+import { HubTransferItem } from '../entities/hub-transfer-item.entity';
 import { TrackingGateway } from '../tracking/tracking.gateway';
+import {
+  ConfirmRouteDto,
+  ConfirmRoutesDto,
+  ConfirmStopDto,
+  MAX_ROUTES_PAGE_LIMIT,
+  QueryRoutesDto,
+} from './dto/confirm-routes.dto';
 
-// ─── DTOs ─────────────────────────────────────────────────────────────────────
-
-export interface ConfirmStopDto {
-  orderId: string;
-  sequenceNo: number;
-  /** Estimated arrival time in minutes-from-midnight (optional, informational) */
-  estimatedArrivalMin?: number | null;
-  latitude?: number;
-  longitude?: number;
-}
-
-export interface ConfirmRouteDto {
-  depotId: string;
-  driverId: string;
-  stops: ConfirmStopDto[];
-  totalDistanceKm: number;
-  totalEstimatedTimeMin: number;
-  totalWeightKg?: number;
-  totalVolumeM3?: number;
-  polyline: [number, number][];
-}
-
-export interface ConfirmRoutesDto {
-  routes: ConfirmRouteDto[];
-}
+export { ConfirmRouteDto, ConfirmRoutesDto, ConfirmStopDto, QueryRoutesDto };
 
 export interface ConfirmedRouteResult {
   routeId: string;
@@ -57,16 +44,6 @@ export interface ConfirmRoutesResult {
   message: string;
   routeIds: string[];
   routes: ConfirmedRouteResult[];
-}
-
-// ─── Query DTOs ───────────────────────────────────────────────────────────────
-
-export interface QueryRoutesDto {
-  driverId?: string;
-  status?: string;
-  date?: string;
-  page?: number;
-  limit?: number;
 }
 
 // ─── RoutesService ────────────────────────────────────────────────────────────
@@ -89,7 +66,16 @@ export class RoutesService {
     @Optional()
     @InjectRepository(ProofOfDelivery)
     private readonly podRepo?: Repository<ProofOfDelivery>,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
+
+  private async invalidateDashboardCache(): Promise<void> {
+    if (this.cacheManager) {
+      await this.cacheManager.del('dashboard_stats').catch(() => undefined);
+    }
+  }
 
   /**
    * Confirms a list of VRP-optimized routes in a SINGLE atomic transaction.
@@ -119,9 +105,17 @@ export class RoutesService {
 
     // ── Pre-validate all input outside the transaction to give clear errors ──
 
-    // Collect all order IDs across all routes
+    // Collect all order IDs across all routes and sort ASC for canonical lock ordering
     const allOrderIds = dto.routes.flatMap((r) => r.stops.map((s) => s.orderId));
-    const uniqueOrderIds = [...new Set(allOrderIds)];
+    const uniqueOrderIds = [...new Set(allOrderIds)].sort();
+    const allDriverIds = dto.routes.map((r) => r.driverId);
+    const uniqueDriverIds = [...new Set(allDriverIds)].sort();
+
+    if (uniqueDriverIds.length !== allDriverIds.length) {
+      throw new ConflictException(
+        'Một tài xế không thể được phân công cùng lúc nhiều tuyến giao hàng trong một lần xác nhận',
+      );
+    }
 
     if (uniqueOrderIds.length !== allOrderIds.length) {
       const counts: Record<string, number> = {};
@@ -153,10 +147,11 @@ export class RoutesService {
     await queryRunner.startTransaction();
 
     try {
-      // 2. Query unassigned orders using Pessimistic Write Lock (SELECT ... FOR UPDATE)
-      // to strictly prevent a race condition where two dispatchers assign the same order simultaneously.
+      // 2. Canonical Lock Order Step A: Lock Orders sorted ASC (SELECT ... FOR UPDATE)
+      // to strictly prevent deadlocks and double-assignment across concurrent dispatchers.
       const existingOrders = await queryRunner.manager.find(Order, {
         where: { id: In(uniqueOrderIds) },
+        order: { id: 'ASC' },
         lock: { mode: 'pessimistic_write' },
       });
       const orderMap = new Map(existingOrders.map((o) => [o.id, o]));
@@ -175,6 +170,57 @@ export class RoutesService {
         throw new ConflictException(
           `These orders are not in NEW status and cannot be re-assigned: ${summary}`,
         );
+      }
+
+      // 2b. Guard against orders locked in an active hub transfer + Canonical Lock Order Step B: Lock Drivers ASC
+      if (typeof queryRunner.manager.createQueryBuilder === 'function') {
+        const activeTransfers = await queryRunner.manager
+          .createQueryBuilder(HubTransferItem, 'hti')
+          .where('hti.activeOrderId IN (:...ids)', { ids: uniqueOrderIds })
+          .getMany();
+        if (activeTransfers.length > 0) {
+          const busyOrder = orderMap.get(activeTransfers[0].orderId);
+          throw new ConflictException(
+            `Đơn hàng ${busyOrder?.code ?? activeTransfers[0].orderId} đang nằm trong chuyến trung chuyển liên kho hoạt động, không thể đưa vào tuyến giao.`,
+          );
+        }
+
+        const lockedDrivers = await queryRunner.manager
+          .createQueryBuilder(Driver, 'driver')
+          .setLock('pessimistic_write')
+          .where('driver.userId IN (:...ids)', { ids: uniqueDriverIds })
+          .orderBy('driver.userId', 'ASC')
+          .getMany();
+        const lockedDriverMap = new Map(lockedDrivers.map((d) => [d.userId, d]));
+        for (const driverId of uniqueDriverIds) {
+          const drv = lockedDriverMap.get(driverId);
+          if (!drv) {
+            throw new NotFoundException(`Driver not found: ${driverId}`);
+          }
+          if (drv.currentShiftStatus === String(DriverShiftStatus.BUSY)) {
+            throw new ConflictException(
+              `Tài xế (${driverId}) đang bận giao tuyến khác (BUSY), không thể phân công đồng thời.`,
+            );
+          }
+          if (drv.currentShiftStatus === String(DriverShiftStatus.OFFLINE)) {
+            throw new ConflictException(
+              `Tài xế (${driverId}) đang ngoại tuyến (OFFLINE), chưa mở ca làm việc.`,
+            );
+          }
+        }
+      }
+
+      // Enforce physical Hub presence: an order physically sitting at Hub A cannot be dispatched from Hub B
+      for (const r of dto.routes) {
+        for (const s of r.stops) {
+          const ord = orderMap.get(s.orderId);
+          const physicalDepotId = ord?.currentDepotId ?? ord?.depotId ?? null;
+          if (ord && physicalDepotId && physicalDepotId !== r.depotId) {
+            throw new ConflictException(
+              `Đơn hàng ${ord.code} hiện không nằm vật lý tại Hub điều phối (${r.depotId}), đang ở Hub ${physicalDepotId}`,
+            );
+          }
+        }
       }
       for (const r of dto.routes) {
         const routeId = crypto.randomUUID();
@@ -210,23 +256,24 @@ export class RoutesService {
         });
         const driverName = driverUser?.fullName ?? r.driverId;
 
-        // 4. INSERT stops in sequence order
+        // 4. Bulk INSERT stops in sequence order
         const sortedStops = [...r.stops].sort((a, b) => a.sequenceNo - b.sequenceNo);
-        for (const s of sortedStops) {
+        const stopRows = sortedStops.map((s) => {
           const ord = orderMap.get(s.orderId);
           if (ord && ord.depotId && ord.depotId !== r.depotId) {
             throw new BadRequestException('Đơn hàng không thuộc quyền quản lý của Kho hiện tại');
           }
-
-          const stopId = crypto.randomUUID();
-          await queryRunner.manager.insert(Stop, {
-            id: stopId,
+          return {
+            id: crypto.randomUUID(),
             routeId,
             orderId: s.orderId,
             sequenceNo: s.sequenceNo,
             status: 'PENDING',
             arrivedAt: null,
-          });
+          };
+        });
+        if (stopRows.length > 0) {
+          await queryRunner.manager.insert(Stop, stopRows);
         }
 
         // 5. Bulk UPDATE orders status → ASSIGNED and link driverId
@@ -237,13 +284,14 @@ export class RoutesService {
           { status: OrderStatus.ASSIGNED, driverId: r.driverId, updatedAt: new Date() },
         );
 
-        // 6. INSERT audit log per order
-        for (const orderId of routeOrderIds) {
-          await queryRunner.manager.insert(OrderStatusHistory, {
-            orderId,
-            status: OrderStatus.ASSIGNED,
-            note: `Assigned to route ${routeCode} for driver ${driverName}`,
-          });
+        // 6. Bulk INSERT audit log per order
+        const historyRows = routeOrderIds.map((orderId) => ({
+          orderId,
+          status: OrderStatus.ASSIGNED,
+          note: `Assigned to route ${routeCode} for driver ${driverName}`,
+        }));
+        if (historyRows.length > 0) {
+          await queryRunner.manager.insert(OrderStatusHistory, historyRows);
         }
 
         // 7. UPDATE driver shift status → BUSY
@@ -263,6 +311,7 @@ export class RoutesService {
       }
 
       await queryRunner.commitTransaction();
+      await this.invalidateDashboardCache();
       this.logger.log(
         `Confirmed ${confirmedRoutes.length} routes with ${allOrderIds.length} orders assigned`,
       );
@@ -312,7 +361,9 @@ export class RoutesService {
     page: number;
     limit: number;
   }> {
-    const { driverId, status, date, page = 1, limit = 20 } = query;
+    const { driverId, status, date } = query;
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.min(MAX_ROUTES_PAGE_LIMIT, Math.max(1, Number(query.limit) || 20));
 
     const qb = this.routeRepo.createQueryBuilder('route');
 

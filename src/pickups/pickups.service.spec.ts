@@ -144,6 +144,7 @@ describe('PickupsService (Unit)', () => {
     queryRunner.manager.findOne
       .mockResolvedValueOnce(order)
       .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
       .mockResolvedValueOnce(driver)
       .mockResolvedValueOnce(driverUser)
       .mockResolvedValueOnce(hub);
