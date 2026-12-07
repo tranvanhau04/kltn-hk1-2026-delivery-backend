@@ -12,6 +12,7 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { podMulterOptions } from '../stops/config/pod-multer.config';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { UserRole } from '../entities/user.entity';
@@ -59,7 +60,7 @@ export class DriverPickupsController {
    */
   @Post(':id/picked-up')
   @HttpCode(HttpStatus.OK)
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', podMulterOptions))
   confirmPickedUp(
     @Param('id') id: string,
     @Body() dto: PickedUpDto,

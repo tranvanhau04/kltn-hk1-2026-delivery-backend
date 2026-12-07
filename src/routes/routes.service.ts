@@ -167,8 +167,9 @@ export class RoutesService {
         throw new NotFoundException(`Order IDs not found: ${missingIds.join(', ')}`);
       }
 
-      // Check for orders already assigned
-      const alreadyAssigned = existingOrders.filter((o) => o.status !== OrderStatus.NEW);
+      // Check for orders already assigned (allow NEW and RESCHEDULED orders to be dispatched)
+      const assignableStatuses = new Set<OrderStatus>([OrderStatus.NEW, OrderStatus.RESCHEDULED]);
+      const alreadyAssigned = existingOrders.filter((o) => !assignableStatuses.has(o.status));
       if (alreadyAssigned.length > 0) {
         const summary = alreadyAssigned.map((o) => `${o.code} (${o.status})`).join(', ');
         throw new ConflictException(
@@ -487,8 +488,18 @@ export class RoutesService {
                 weightKg: Number(s.order.weightKg),
                 volumeM3: Number(s.order.volumeM3),
                 itemName: s.order.itemName ?? null,
+                senderName: s.order.senderName || s.order.customer?.fullName || null,
+                senderPhone: s.order.senderPhone || s.order.customer?.phone || null,
+                pickupAddress: s.order.pickupAddress ?? null,
+                serviceType: s.order.serviceType ?? 'STANDARD',
+                pickupMethod: s.order.pickupMethod ?? 'DROP_OFF_AT_HUB',
+                declaredValue: Number(s.order.declaredValue ?? 0),
+                notes: s.order.notes ?? null,
                 customer: s.order.customer
-                  ? { fullName: s.order.customer.fullName }
+                  ? {
+                      fullName: s.order.customer.fullName,
+                      phone: s.order.customer.phone ?? null,
+                    }
                   : null,
                 codAmount: Number(s.order.codAmount),
                 deliveryFee: Number(s.order.deliveryFee ?? 0),
@@ -608,8 +619,18 @@ export class RoutesService {
                 weightKg: Number(s.order.weightKg),
                 volumeM3: Number(s.order.volumeM3),
                 itemName: s.order.itemName ?? null,
+                senderName: s.order.senderName || s.order.customer?.fullName || null,
+                senderPhone: s.order.senderPhone || s.order.customer?.phone || null,
+                pickupAddress: s.order.pickupAddress ?? null,
+                serviceType: s.order.serviceType ?? 'STANDARD',
+                pickupMethod: s.order.pickupMethod ?? 'DROP_OFF_AT_HUB',
+                declaredValue: Number(s.order.declaredValue ?? 0),
+                notes: s.order.notes ?? null,
                 customer: s.order.customer
-                  ? { fullName: s.order.customer.fullName }
+                  ? {
+                      fullName: s.order.customer.fullName,
+                      phone: s.order.customer.phone ?? null,
+                    }
                   : null,
                 codAmount: Number(s.order.codAmount),
                 deliveryFee: Number(s.order.deliveryFee ?? 0),

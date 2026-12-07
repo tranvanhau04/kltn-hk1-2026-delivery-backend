@@ -13,13 +13,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, Brackets } from 'typeorm';
 import * as xlsx from 'xlsx';
 import * as crypto from 'crypto';
-import {
-  CodSettlementStatus,
-  FeePayer,
-  Order,
-  OrderSource,
-  OrderStatus,
-} from '../entities/order.entity';
+import { CodSettlementStatus, Order, OrderSource, OrderStatus } from '../entities/order.entity';
 import { Depot } from '../entities/depot.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Stop } from '../entities/stop.entity';
@@ -64,9 +58,42 @@ interface RawOrderWithDriver {
   route_driver_id?: string | null;
 }
 
+export interface OrderTimelineItem {
+  id: string;
+  status: string;
+  note: string | null;
+  createdAt: Date;
+}
+
+export interface OrderPickupTaskBrief {
+  id: string;
+  status: string;
+  driverId: string;
+  driverName: string | null;
+  driverPhone: string | null;
+  driverLicensePlate: string | null;
+  targetHubId: string;
+  targetHubName: string | null;
+  pickupPhotoUrl: string | null;
+  failureReason: string | null;
+  assignedAt: Date | null;
+  startedAt: Date | null;
+  pickedUpAt: Date | null;
+  handedOverAt: Date | null;
+  completedAt: Date | null;
+}
+
 export type OrderWithDriver = Order & {
   driverName: string | null;
   driverId: string | null;
+  driverPhone?: string | null;
+  driverLicensePlate?: string | null;
+  pickupDriverName?: string | null;
+  pickupDriverPhone?: string | null;
+  pickupDriverLicensePlate?: string | null;
+  zoneName?: string | null;
+  timeline?: OrderTimelineItem[];
+  pickupTasks?: OrderPickupTaskBrief[];
 };
 
 @Injectable()
@@ -205,12 +232,14 @@ export class OrdersService {
     return { data, total };
   }
 
-  /** Returns orders with status NEW filtered by hubId or regionId (or all if neither) */
+  /** Returns orders with status NEW or RESCHEDULED filtered by hubId or regionId (or all if neither) */
   async findPool(hubId?: string, regionId?: string): Promise<Order[]> {
     const qb = this.orderRepo
       .createQueryBuilder('order')
       .leftJoinAndSelect('order.depot', 'depot')
-      .where('order.status = :status', { status: OrderStatus.NEW });
+      .where('order.status IN (:...poolStatuses)', {
+        poolStatuses: [OrderStatus.NEW, OrderStatus.RESCHEDULED],
+      });
 
     if (hubId) {
       qb.andWhere('order.depot_id = :hubId', { hubId });
@@ -249,16 +278,36 @@ export class OrdersService {
     return counts;
   }
 
-  /** Returns a single order by ID */
+  /** Returns a single order by ID with full 3PL details, timeline, pickup tasks, and driver/zone info */
   async findById(id: string): Promise<OrderWithDriver> {
     const qb = this.orderRepo
       .createQueryBuilder('order')
       .leftJoinAndSelect('order.depot', 'depot')
+      .leftJoinAndSelect('order.pickupDepot', 'pickupDepot')
+      .leftJoinAndSelect('order.customer', 'customer')
       .leftJoin('stops', 'stop', 'stop.order_id = order.id')
       .leftJoin('routes', 'route', 'route.id = stop.route_id')
-      .leftJoin('users', 'driver_user', 'driver_user.id = route.driver_id')
+      .leftJoin(
+        'users',
+        'driver_user',
+        'driver_user.id = COALESCE(route.driver_id, order.driver_id)',
+      )
+      .leftJoin('drivers', 'delivery_driver', 'delivery_driver.user_id = driver_user.id')
+      .leftJoin('users', 'pickup_driver_user', 'pickup_driver_user.id = order.pickup_driver_id')
+      .leftJoin(
+        'drivers',
+        'pickup_driver_tbl',
+        'pickup_driver_tbl.user_id = order.pickup_driver_id',
+      )
+      .leftJoin('zones', 'zone_tbl', 'zone_tbl.id = order.zone_id')
       .addSelect('driver_user.full_name', 'driverName')
-      .addSelect('route.driver_id', 'driverId')
+      .addSelect('driver_user.phone', 'driverPhone')
+      .addSelect('delivery_driver.license_plate', 'driverLicensePlate')
+      .addSelect('COALESCE(route.driver_id, order.driver_id)', 'driverId')
+      .addSelect('pickup_driver_user.full_name', 'pickupDriverName')
+      .addSelect('pickup_driver_user.phone', 'pickupDriverPhone')
+      .addSelect('pickup_driver_tbl.license_plate', 'pickupDriverLicensePlate')
+      .addSelect('zone_tbl.name', 'zoneName')
       .where('order.id = :id', { id });
 
     const { entities, raw } = await qb.getRawAndEntities();
@@ -266,12 +315,98 @@ export class OrdersService {
       throw new NotFoundException(`Không tìm thấy đơn hàng với ID: ${id}`);
     }
     const order = entities[0];
-    const rawItem = (raw as RawOrderWithDriver[])[0];
+    const rawItem = (
+      raw as Array<
+        RawOrderWithDriver & {
+          driverPhone?: string | null;
+          driverLicensePlate?: string | null;
+          pickupDriverName?: string | null;
+          pickupDriverPhone?: string | null;
+          pickupDriverLicensePlate?: string | null;
+          zoneName?: string | null;
+        }
+      >
+    )[0];
+
     const driverName: string | null = rawItem?.driverName ?? rawItem?.driver_user_full_name ?? null;
-    const driverId: string | null = rawItem?.driverId ?? rawItem?.route_driver_id ?? null;
+    const driverId: string | null =
+      rawItem?.driverId ?? rawItem?.route_driver_id ?? order.driverId ?? null;
+
+    // Fetch chronological status timeline
+    const historyRows = await this.historyRepo.find({
+      where: { orderId: id },
+      order: { createdAt: 'ASC' },
+    });
+    const timeline: OrderTimelineItem[] = historyRows.map((h) => ({
+      id: h.id,
+      status: h.status,
+      note: h.note,
+      createdAt: h.createdAt,
+    }));
+
+    // Fetch pickup task history (with resolved photo URL if present)
+    let pickupTasks: OrderPickupTaskBrief[] = [];
+    if (this.pickupTaskRepo) {
+      const taskRows = await this.pickupTaskRepo
+        .createQueryBuilder('task')
+        .leftJoinAndSelect('task.targetHub', 'targetHub')
+        .leftJoin('users', 'du', 'du.id = task.driver_id')
+        .leftJoin('drivers', 'd', 'd.user_id = task.driver_id')
+        .addSelect('du.full_name', 'taskDriverName')
+        .addSelect('du.phone', 'taskDriverPhone')
+        .addSelect('d.license_plate', 'taskDriverPlate')
+        .where('task.order_id = :orderId', { orderId: id })
+        .orderBy('task.created_at', 'DESC')
+        .getRawAndEntities();
+
+      pickupTasks = await Promise.all(
+        taskRows.entities.map(async (t, idx) => {
+          const r = taskRows.raw[idx] as {
+            taskDriverName?: string | null;
+            taskDriverPhone?: string | null;
+            taskDriverPlate?: string | null;
+          };
+          let photoUrl: string | null = t.pickupPhotoUrl ?? null;
+          if (photoUrl && !/^https?:\/\//i.test(photoUrl)) {
+            try {
+              photoUrl = await this.s3Service.getPresignedUrl(photoUrl);
+            } catch {
+              // Keep stored key if presign fails
+            }
+          }
+          return {
+            id: t.id,
+            status: t.status,
+            driverId: t.driverId,
+            driverName: r?.taskDriverName ?? null,
+            driverPhone: r?.taskDriverPhone ?? null,
+            driverLicensePlate: r?.taskDriverPlate ?? null,
+            targetHubId: t.targetHubId,
+            targetHubName: t.targetHub?.name ?? null,
+            pickupPhotoUrl: photoUrl,
+            failureReason: t.failureReason ?? null,
+            assignedAt: t.assignedAt ?? null,
+            startedAt: t.startedAt ?? null,
+            pickedUpAt: t.pickedUpAt ?? null,
+            handedOverAt: t.handedOverAt ?? null,
+            completedAt: t.completedAt ?? null,
+          };
+        }),
+      );
+    }
+
     return Object.assign(new Order(), order, {
       driverName,
       driverId,
+      driverPhone: rawItem?.driverPhone ?? null,
+      driverLicensePlate: rawItem?.driverLicensePlate ?? null,
+      pickupDriverName: rawItem?.pickupDriverName ?? pickupTasks[0]?.driverName ?? null,
+      pickupDriverPhone: rawItem?.pickupDriverPhone ?? pickupTasks[0]?.driverPhone ?? null,
+      pickupDriverLicensePlate:
+        rawItem?.pickupDriverLicensePlate ?? pickupTasks[0]?.driverLicensePlate ?? null,
+      zoneName: rawItem?.zoneName ?? null,
+      timeline,
+      pickupTasks,
     });
   }
 
@@ -526,9 +661,9 @@ export class OrdersService {
         throw new NotFoundException(`Order with ID "${id}" not found`);
       }
 
-      if (order.status !== OrderStatus.FAILED) {
+      if (order.status !== OrderStatus.FAILED && order.status !== OrderStatus.RESCHEDULED) {
         throw new ConflictException(
-          `Chỉ có thể bắt đầu hoàn hàng khi đơn đang ở trạng thái FAILED (hiện tại: ${order.status}).`,
+          `Chỉ có thể bắt đầu hoàn hàng khi đơn đang ở trạng thái FAILED hoặc RESCHEDULED (hiện tại: ${order.status}).`,
         );
       }
 
@@ -609,7 +744,9 @@ export class OrdersService {
 
       const now = new Date();
       order.status = OrderStatus.RETURNED;
-      order.codSettlementStatus = CodSettlementStatus.RETURN_FEE_PENDING;
+      order.codSettlementStatus = order.customerId
+        ? CodSettlementStatus.RETURN_FEE_PENDING
+        : CodSettlementStatus.NONE;
       order.settledShopCodAmount = 0;
       order.platformFeeCollected = 0;
       if (user?.sub) {

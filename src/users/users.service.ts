@@ -431,14 +431,10 @@ export class UsersService {
     // Preload existing emails and phones from DB (ignore null/empty emails from phone-only CUSTOMERs)
     const existingUsers = await this.userRepo.find({ select: ['email', 'phone'] });
     const dbEmails = new Set(
-      existingUsers
-        .map((u) => (u.email || '').trim().toLowerCase())
-        .filter((e) => e.length > 0),
+      existingUsers.map((u) => (u.email || '').trim().toLowerCase()).filter((e) => e.length > 0),
     );
     const dbPhones = new Set(
-      existingUsers
-        .map((u) => (u.phone || '').trim())
-        .filter((p) => p.length > 0),
+      existingUsers.map((u) => (u.phone || '').trim()).filter((p) => p.length > 0),
     );
 
     const seenEmails = new Map<string, number>();

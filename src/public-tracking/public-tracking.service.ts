@@ -151,6 +151,27 @@ export class PublicTrackingService {
     );
   }
 
+  private getStatusProgressRank(status: string): number {
+    const rankMap: Record<string, number> = {
+      [OrderStatus.CREATED]: 1,
+      [OrderStatus.CONFIRMED]: 2,
+      [OrderStatus.PICKUP_ASSIGNED]: 3,
+      [OrderStatus.PICKING_UP]: 4,
+      [OrderStatus.PICKED_UP]: 5,
+      [OrderStatus.AT_HUB]: 6,
+      [OrderStatus.NEW]: 7,
+      [OrderStatus.ASSIGNED]: 8,
+      [OrderStatus.IN_TRANSIT]: 9,
+      [OrderStatus.RESCHEDULED]: 10,
+      [OrderStatus.DELIVERED]: 11,
+      [OrderStatus.FAILED]: 11,
+      [OrderStatus.RETURNING]: 12,
+      [OrderStatus.RETURNED]: 13,
+      [OrderStatus.CANCELLED]: 14,
+    };
+    return rankMap[status] ?? 99;
+  }
+
   async trackByOrderCode(orderCode: string): Promise<PublicTrackingResponse> {
     const normalizedCode = orderCode?.trim();
     if (!normalizedCode) {
@@ -168,6 +189,17 @@ export class PublicTrackingService {
     const histories = await this.historyRepo.find({
       where: { orderId: order.id },
       order: { createdAt: 'ASC' },
+    });
+
+    histories.sort((a, b) => {
+      const secA = Math.floor(new Date(a.createdAt).getTime() / 1000);
+      const secB = Math.floor(new Date(b.createdAt).getTime() / 1000);
+      if (secA !== secB) return secA - secB;
+      const rankDiff = this.getStatusProgressRank(a.status) - this.getStatusProgressRank(b.status);
+      if (rankDiff !== 0) return rankDiff;
+      const msDiff = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      if (msDiff !== 0) return msDiff;
+      return a.id.localeCompare(b.id);
     });
 
     const currentMeta = this.getStatusMeta(order.status);

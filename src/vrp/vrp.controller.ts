@@ -80,9 +80,9 @@ export class VrpController {
       throw new BadRequestException(`Không tìm thấy Hub với ID: ${dto.depotId}`);
     }
 
-    // Geographical Clustering: Filter / group unassigned orders by zone/district
+    // Geographical Clustering: Filter / group unassigned orders (NEW & RESCHEDULED) by zone/district
     const orderWhere: Record<string, any> = {
-      status: OrderStatus.NEW,
+      status: In([OrderStatus.NEW, OrderStatus.RESCHEDULED]),
     };
     if (depot?.id && !dto.orderIds?.length) {
       orderWhere.depotId = depot.id;

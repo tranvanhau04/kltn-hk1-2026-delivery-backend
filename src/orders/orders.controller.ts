@@ -8,6 +8,8 @@ import {
   UseInterceptors,
   UploadedFile,
   Query,
+  HttpException,
+  InternalServerErrorException,
   ForbiddenException,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
@@ -177,12 +179,12 @@ export class OrdersController {
     try {
       return await this.ordersService.importExcel(file);
     } catch (error: unknown) {
-      console.error('Import Excel Error:', error);
-      return {
-        statusCode: 500,
-        message: (error as Error).message,
-        stack: (error as Error).stack,
-      };
+      if (error instanceof HttpException) {
+        throw error;
+      }
+      throw new InternalServerErrorException(
+        error instanceof Error ? error.message : 'Không thể xử lý tệp Excel tải lên',
+      );
     }
   }
 }

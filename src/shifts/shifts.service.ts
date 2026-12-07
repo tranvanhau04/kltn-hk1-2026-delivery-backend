@@ -442,9 +442,7 @@ export class ShiftsService {
                   weightKg: Number(s.order.weightKg),
                   volumeM3: Number(s.order.volumeM3),
                   itemName: s.order.itemName ?? null,
-                  customer: s.order.customer
-                    ? { fullName: s.order.customer.fullName }
-                    : null,
+                  customer: s.order.customer ? { fullName: s.order.customer.fullName } : null,
                   codAmount: Number(s.order.codAmount),
                   deliveryFee: Number(s.order.deliveryFee ?? 0),
                   insuranceFee: Number(s.order.insuranceFee ?? 0),

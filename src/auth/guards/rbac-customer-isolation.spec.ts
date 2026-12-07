@@ -25,7 +25,11 @@ import { TrackingGateway } from '../../tracking/tracking.gateway';
 import { TrackingLog } from '../../entities/tracking-log.entity';
 import { Shift } from '../../entities/shift.entity';
 
-function createHttpContext(controllerClass: new (...args: never[]) => unknown, handlerName: string, role: UserRole): ExecutionContext {
+function createHttpContext(
+  controllerClass: new (...args: never[]) => unknown,
+  handlerName: string,
+  role: UserRole,
+): ExecutionContext {
   const proto = controllerClass.prototype as Record<string, unknown>;
   const handler = proto[handlerName] as (...args: unknown[]) => unknown;
   return {
@@ -102,23 +106,26 @@ describe('RBAC Customer Isolation — Internal APIs & TrackingGateway (P0)', () 
       userRepo,
     );
 
+    const emitMock = jest.fn();
+    const joinMock = jest.fn();
+    const disconnectMock = jest.fn();
     const mockClient = {
       id: 'sock-cust-1',
       handshake: { auth: { token: 'fake-customer-jwt' }, headers: {} },
-      emit: jest.fn(),
-      join: jest.fn(),
-      disconnect: jest.fn(),
+      emit: emitMock,
+      join: joinMock,
+      disconnect: disconnectMock,
       rooms: new Set<string>(),
     } as unknown as Socket;
 
     await gateway.handleConnection(mockClient);
 
-    expect(mockClient.join).not.toHaveBeenCalled();
-    expect(mockClient.emit).toHaveBeenCalledWith(
+    expect(joinMock).not.toHaveBeenCalled();
+    expect(emitMock).toHaveBeenCalledWith(
       'connection_error',
-      expect.objectContaining({ message: expect.stringContaining('Forbidden') }),
+      expect.objectContaining({ message: expect.stringContaining('Forbidden') as unknown }),
     );
-    expect(mockClient.disconnect).toHaveBeenCalledWith(true);
+    expect(disconnectMock).toHaveBeenCalledWith(true);
   });
 
   const driverAllowedCases: Array<[string, new (...args: never[]) => unknown, string]> = [
@@ -189,21 +196,24 @@ describe('RBAC Customer Isolation — Internal APIs & TrackingGateway (P0)', () 
       userRepo,
     );
 
+    const emitMock = jest.fn();
+    const joinMock = jest.fn().mockResolvedValue(undefined);
+    const disconnectMock = jest.fn();
     const mockClient = {
       id: 'sock-drv-1',
       handshake: { auth: { token: 'valid-driver-jwt' }, headers: {} },
-      emit: jest.fn(),
-      join: jest.fn().mockResolvedValue(undefined),
-      disconnect: jest.fn(),
+      emit: emitMock,
+      join: joinMock,
+      disconnect: disconnectMock,
       rooms: new Set<string>(['active_drivers', 'driver_drv-1']),
     } as unknown as Socket;
 
     await gateway.handleConnection(mockClient);
 
-    expect(mockClient.disconnect).not.toHaveBeenCalled();
-    expect(mockClient.join).toHaveBeenCalledWith('active_drivers');
-    expect(mockClient.join).toHaveBeenCalledWith('driver_drv-1');
-    expect(mockClient.emit).toHaveBeenCalledWith(
+    expect(disconnectMock).not.toHaveBeenCalled();
+    expect(joinMock).toHaveBeenCalledWith('active_drivers');
+    expect(joinMock).toHaveBeenCalledWith('driver_drv-1');
+    expect(emitMock).toHaveBeenCalledWith(
       'connected',
       expect.objectContaining({ userId: 'drv-1', role: UserRole.DRIVER }),
     );

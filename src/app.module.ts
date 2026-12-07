@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Logger, Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
 import { AppController } from './app.controller';
@@ -48,11 +48,18 @@ import { SettlementsModule } from './settlements/settlements.module';
       imports: [ConfigModule],
       inject: [ConfigService],
       useFactory: async (configService: ConfigService) => {
+        const logger = new Logger('CacheModule');
         const redisUrl = configService.get<string>('REDIS_URL')?.trim();
         const host = configService.get<string>('REDIS_HOST')?.trim() || 'localhost';
         const port = parseInt(configService.get<string>('REDIS_PORT') || '6379', 10);
         const password = configService.get<string>('REDIS_PASSWORD')?.trim() || undefined;
         const username = configService.get<string>('REDIS_USERNAME')?.trim() || undefined;
+
+        const baseSocketOptions = {
+          connectTimeout: 2500,
+          reconnectStrategy: (retries: number) =>
+            retries > 5 ? false : Math.min(retries * 300, 1500),
+        };
 
         let storeOptions: Parameters<typeof redisStore>[0];
         if (redisUrl && !configService.get<string>('REDIS_HOST')?.trim()) {
@@ -65,6 +72,8 @@ import { SettlementsModule } from './settlements/settlements.module';
           }
           storeOptions = {
             url: parsed.toString(),
+            disableOfflineQueue: true,
+            socket: baseSocketOptions,
             ttl: 60 * 1000,
           };
         } else {
@@ -72,17 +81,35 @@ import { SettlementsModule } from './settlements/settlements.module';
             socket: {
               host,
               port,
+              ...baseSocketOptions,
             },
+            disableOfflineQueue: true,
             ...(username ? { username } : {}),
             ...(password ? { password } : {}),
             ttl: 60 * 1000,
           };
         }
 
-        const store = await redisStore(storeOptions);
-        return {
-          store: () => store,
-        };
+        try {
+          const store = await redisStore(storeOptions);
+          if (store?.client && typeof store.client.on === 'function') {
+            store.client.on('error', (err: Error) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              logger.warn(`[RedisCache] Redis client error (non-fatal): ${msg}`);
+            });
+          }
+          return {
+            store: () => store,
+          };
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logger.warn(
+            `[RedisCache] Không thể kết nối Redis (${msg}). Fallback sang in-memory cache.`,
+          );
+          return {
+            ttl: 60 * 1000,
+          };
+        }
       },
     }),
     AuthModule,

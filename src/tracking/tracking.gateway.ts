@@ -128,9 +128,7 @@ export class TrackingGateway implements OnGatewayConnection, OnGatewayDisconnect
       if (typeof this.userRepo?.findOne === 'function') {
         const dbUser = await this.userRepo.findOne({ where: { id: userId } });
         if (dbUser && dbUser.status !== UserStatus.ACTIVE) {
-          this.logger.warn(
-            `[WS] Client ${client.id} rejected: user ${userId} is ${dbUser.status}`,
-          );
+          this.logger.warn(`[WS] Client ${client.id} rejected: user ${userId} is ${dbUser.status}`);
           client.emit('connection_error', { message: 'Unauthorized: account inactive' });
           client.disconnect(true);
           return;

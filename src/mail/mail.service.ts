@@ -28,7 +28,8 @@ export class MailService {
    * Send password reset email containing 6-digit OTP and reset web link.
    */
   async sendPasswordResetEmail(toEmail: string, otp: string, resetLink: string): Promise<boolean> {
-    const isDev = (this.configService.get<string>('NODE_ENV') || 'development') === 'development';
+    const isDev =
+      (this.configService.get<string>('NODE_ENV') || '').trim().toLowerCase() === 'development';
     const mailFrom =
       this.configService.get<string>('MAIL_FROM') ||
       '"Smart Express Support" <support@smartexpress.vn>';
