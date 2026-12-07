@@ -736,6 +736,29 @@ export class SettlementsService {
       });
       await manager.save(OrderStatusHistory, history);
 
+      // 13. Auto-close PENDING_SETTLEMENT shift if no more SHORTFALL_PENDING_REVIEW orders remain in this shift
+      if (lockedShift && lockedShift.status === ShiftStatus.PENDING_SETTLEMENT) {
+        const remainingShortfallRows = await manager.query<Array<{ cnt: string | number }>>(
+          `SELECT COUNT(DISTINCT o2.id) AS cnt
+           FROM orders o2
+           INNER JOIN stops s2 ON s2.order_id = o2.id AND s2.status = 'COMPLETED'
+           INNER JOIN routes r2 ON r2.id = s2.route_id
+           WHERE r2.shift_id = ?
+             AND o2.cod_settlement_status = ?`,
+          [lockedShift.id, CodSettlementStatus.SHORTFALL_PENDING_REVIEW],
+        );
+        const remainingShortfalls = Number(remainingShortfallRows?.[0]?.cnt || 0);
+        if (remainingShortfalls === 0) {
+          lockedShift.status = ShiftStatus.CLOSED;
+          lockedShift.reconciledBy = user.sub;
+          lockedShift.reconciledAt = now;
+          await manager.save(Shift, lockedShift);
+          this.logger.log(
+            `Auto-closed shift ${lockedShift.id} -> CLOSED after resolving all shortfall orders.`,
+          );
+        }
+      }
+
       this.logger.log(
         `Resolved ${classified.shortfallType} for order ${order.id} (${order.code}) ` +
           `by admin ${user.sub} via ${dto.resolution}: debt=${allocation.driverDebtAmount}, ` +
@@ -790,17 +813,23 @@ export class SettlementsService {
           }>
         >(
           `SELECT
-             COALESCE(SUM(CASE WHEN status <> ? THEN total_cod_collected ELSE 0 END), 0) AS total_cod_settled,
-             COALESCE(SUM(CASE WHEN status <> ? THEN total_shipping_fee ELSE 0 END), 0) AS total_shipping_fee,
-             COALESCE(SUM(CASE WHEN status <> ? THEN total_return_fee ELSE 0 END), 0) AS total_return_fee,
+             COALESCE(SUM(CASE WHEN status IN (?, ?, ?) THEN total_cod_collected ELSE 0 END), 0) AS total_cod_settled,
+             COALESCE(SUM(CASE WHEN status IN (?, ?, ?) THEN total_shipping_fee ELSE 0 END), 0) AS total_shipping_fee,
+             COALESCE(SUM(CASE WHEN status IN (?, ?, ?) THEN total_return_fee ELSE 0 END), 0) AS total_return_fee,
              COALESCE(SUM(CASE WHEN status = ? THEN net_payout_amount ELSE 0 END), 0) AS total_paid_out,
              COALESCE(SUM(CASE WHEN status IN (?, ?) THEN 1 ELSE 0 END), 0) AS pending_payout_count,
              COALESCE(SUM(CASE WHEN status IN (?, ?, ?) THEN 1 ELSE 0 END), 0) AS completed_payout_count
            FROM cod_payouts`,
           [
-            CodPayoutStatus.CANCELLED,
-            CodPayoutStatus.CANCELLED,
-            CodPayoutStatus.CANCELLED,
+            CodPayoutStatus.PAID,
+            CodPayoutStatus.SETTLED_DEBT_OFFSET,
+            CodPayoutStatus.DEBT_CARRIED_FORWARD,
+            CodPayoutStatus.PAID,
+            CodPayoutStatus.SETTLED_DEBT_OFFSET,
+            CodPayoutStatus.DEBT_CARRIED_FORWARD,
+            CodPayoutStatus.PAID,
+            CodPayoutStatus.SETTLED_DEBT_OFFSET,
+            CodPayoutStatus.DEBT_CARRIED_FORWARD,
             CodPayoutStatus.PAID,
             CodPayoutStatus.DRAFT,
             CodPayoutStatus.CONFIRMED,

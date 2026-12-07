@@ -16,7 +16,7 @@ import * as fs from 'fs';
 import { v4 as uuidv4 } from 'uuid';
 
 import { Stop } from '../entities/stop.entity';
-import { CodSettlementStatus, Order, OrderStatus } from '../entities/order.entity';
+import { CodSettlementStatus, FeePayer, Order, OrderStatus } from '../entities/order.entity';
 import { Route } from '../entities/route.entity';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
@@ -310,6 +310,14 @@ export class StopsService {
       }
 
       const codEvaluation = evaluatePodCodCollection(lockedExpectedCod, finalCod);
+      const totalShippingFee = roundMoney(
+        (Number(lockedOrder.deliveryFee) || 0) + (Number(lockedOrder.insuranceFee) || 0),
+      );
+      const isZeroCodSenderShopOrder =
+        Boolean(lockedOrder.customerId) &&
+        lockedOrder.feePayer === FeePayer.SENDER &&
+        lockedExpectedCod <= 0 &&
+        totalShippingFee > 0;
       const now = new Date();
 
       // 5.4. Create or Update ProofOfDelivery record (Lưu Object Key: pod/pod-xxx.jpg)
@@ -348,10 +356,19 @@ export class StopsService {
 
       // 5.6. Update Order: status = DELIVERED + COD settlement & shortfall evaluation
       lockedOrder.status = OrderStatus.DELIVERED;
-      lockedOrder.codSettlementStatus = codEvaluation.codSettlementStatus;
-      lockedOrder.shortfallAmount = codEvaluation.shortfallAmount;
-      lockedOrder.settledShopCodAmount = codEvaluation.settledShopCodAmount;
-      lockedOrder.platformFeeCollected = codEvaluation.platformFeeCollected;
+      if (isZeroCodSenderShopOrder) {
+        // Zero-COD SENDER-paid Shop order has no driver cash to reconcile at Hub,
+        // so mark RECONCILED_AT_HUB with settledShopCodAmount=0 to ensure shipping fee is billed in CodPayoutsService.
+        lockedOrder.codSettlementStatus = CodSettlementStatus.RECONCILED_AT_HUB;
+        lockedOrder.shortfallAmount = 0;
+        lockedOrder.settledShopCodAmount = 0;
+        lockedOrder.platformFeeCollected = 0;
+      } else {
+        lockedOrder.codSettlementStatus = codEvaluation.codSettlementStatus;
+        lockedOrder.shortfallAmount = codEvaluation.shortfallAmount;
+        lockedOrder.settledShopCodAmount = codEvaluation.settledShopCodAmount;
+        lockedOrder.platformFeeCollected = codEvaluation.platformFeeCollected;
+      }
       lockedOrder.updatedAt = now;
       await queryRunner.manager.save(lockedOrder);
 
@@ -513,8 +530,6 @@ export class StopsService {
       );
     }
 
-    const existingPod = await this.podRepo.findOne({ where: { stopId } });
-
     const order = stop.order;
     if (!order) {
       throw new BadRequestException('Điểm dừng không gắn với đơn hàng nào hợp lệ');
@@ -534,25 +549,65 @@ export class StopsService {
 
     const rescheduledDate = dto.action === 'RESCHEDULED' ? new Date(dto.rescheduledDate!) : null;
 
-    // 4. Execute Database Transaction
+    // 4. Execute Database Transaction with Pessimistic Write Locks (prevent race with submitPod)
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
     try {
+      // Canonical lock order matching submitPod: Order -> Stop -> Route
+      const lockedOrder = await queryRunner.manager.findOne(Order, {
+        where: { id: order.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedOrder) {
+        throw new BadRequestException('Điểm dừng không gắn với đơn hàng nào hợp lệ');
+      }
+
+      const lockedStop = await queryRunner.manager.findOne(Stop, {
+        where: { id: stopId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedStop) {
+        throw new NotFoundException(`Không tìm thấy điểm dừng với id=${stopId}`);
+      }
+
+      const lockedRoute = await queryRunner.manager.findOne(Route, {
+        where: { id: lockedStop.routeId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedRoute) {
+        throw new NotFoundException(`Không tìm thấy lộ trình của điểm dừng này`);
+      }
+
+      // Re-verify terminal state inside lock to prevent overwriting a concurrently delivered POD/COD
+      if (lockedStop.status === 'COMPLETED' || lockedOrder.status === OrderStatus.DELIVERED) {
+        throw new ConflictException(
+          `Điểm dừng/đơn hàng đã hoàn thành giao thành công, không thể chuyển sang ${dto.action}`,
+        );
+      }
+      if (lockedOrder.status === OrderStatus.CANCELLED) {
+        throw new ConflictException('Đơn hàng đã bị hủy, không thể thực hiện giao nhận.');
+      }
+
+      const lockedPod = await queryRunner.manager.findOne(ProofOfDelivery, {
+        where: { stopId: lockedStop.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+
       // 4.1. Create or Update ProofOfDelivery record (Failure Evidence - Lưu Object Key)
       let pod: ProofOfDelivery;
-      if (existingPod) {
-        if (photoKey) existingPod.photoUrl = photoKey;
-        existingPod.codCollected = 0;
-        existingPod.failureReason = dto.failureReason;
-        existingPod.rescheduledDate = rescheduledDate;
-        existingPod.confirmedAt = new Date();
-        pod = await queryRunner.manager.save(existingPod);
+      if (lockedPod) {
+        if (photoKey) lockedPod.photoUrl = photoKey;
+        lockedPod.codCollected = 0;
+        lockedPod.failureReason = dto.failureReason;
+        lockedPod.rescheduledDate = rescheduledDate;
+        lockedPod.confirmedAt = new Date();
+        pod = await queryRunner.manager.save(lockedPod);
       } else {
         pod = queryRunner.manager.create(ProofOfDelivery, {
           id: uuidv4(),
-          stopId: stop.id,
+          stopId: lockedStop.id,
           photoUrl: photoKey,
           codCollected: 0,
           failureReason: dto.failureReason,
@@ -564,18 +619,18 @@ export class StopsService {
 
       // 4.2. Update Stop status
       const newStopStatus = dto.action === 'RESCHEDULED' ? 'SKIPPED' : 'FAILED';
-      stop.status = newStopStatus;
-      if (!stop.arrivedAt) {
-        stop.arrivedAt = new Date();
+      lockedStop.status = newStopStatus;
+      if (!lockedStop.arrivedAt) {
+        lockedStop.arrivedAt = new Date();
       }
-      await queryRunner.manager.save(stop);
+      await queryRunner.manager.save(lockedStop);
 
       // 4.3. Update Order status
       const newOrderStatus =
         dto.action === 'RESCHEDULED' ? OrderStatus.RESCHEDULED : OrderStatus.FAILED;
-      order.status = newOrderStatus;
-      order.updatedAt = new Date();
-      await queryRunner.manager.save(order);
+      lockedOrder.status = newOrderStatus;
+      lockedOrder.updatedAt = new Date();
+      await queryRunner.manager.save(lockedOrder);
 
       // 4.4. Append OrderStatusHistory
       const noteText =
@@ -584,7 +639,7 @@ export class StopsService {
           : `Giao thất bại: ${dto.failureReason}`;
       const history = queryRunner.manager.create(OrderStatusHistory, {
         id: uuidv4(),
-        orderId: order.id,
+        orderId: lockedOrder.id,
         status: newOrderStatus,
         note: noteText,
         createdAt: new Date(),
@@ -594,23 +649,23 @@ export class StopsService {
       // 4.5. Check route auto-completion
       const pendingStopsCount = await queryRunner.manager.count(Stop, {
         where: {
-          routeId: route.id,
+          routeId: lockedRoute.id,
           status: In(['PENDING', 'ARRIVED']),
         },
       });
 
       if (pendingStopsCount === 0) {
-        route.status = 'COMPLETED';
-        await queryRunner.manager.save(route);
+        lockedRoute.status = 'COMPLETED';
+        await queryRunner.manager.save(lockedRoute);
 
         // Reset driver back to ONLINE_READY if their shift is still OPEN
         const openShift = await queryRunner.manager.findOne(Shift, {
-          where: { driverId: route.driverId, status: ShiftStatus.OPEN },
+          where: { driverId: lockedRoute.driverId, status: ShiftStatus.OPEN },
         });
         if (openShift) {
           await queryRunner.manager.update(
             Driver,
-            { userId: route.driverId },
+            { userId: lockedRoute.driverId },
             { currentShiftStatus: DriverShiftStatus.ONLINE_READY },
           );
         }
@@ -624,9 +679,9 @@ export class StopsService {
       return {
         success: true,
         data: {
-          stopId: stop.id,
-          stopStatus: stop.status,
-          orderStatus: order.status,
+          stopId: lockedStop.id,
+          stopStatus: lockedStop.status,
+          orderStatus: lockedOrder.status,
           action: dto.action,
           failureReason: dto.failureReason,
           rescheduledDate: rescheduledDate,
@@ -709,8 +764,18 @@ export class StopsService {
               weightKg: Number(stop.order.weightKg),
               volumeM3: Number(stop.order.volumeM3),
               itemName: stop.order.itemName ?? null,
+              senderName: stop.order.senderName || stop.order.customer?.fullName || null,
+              senderPhone: stop.order.senderPhone || stop.order.customer?.phone || null,
+              pickupAddress: stop.order.pickupAddress ?? null,
+              serviceType: stop.order.serviceType ?? 'STANDARD',
+              pickupMethod: stop.order.pickupMethod ?? 'DROP_OFF_AT_HUB',
+              declaredValue: Number(stop.order.declaredValue ?? 0),
+              notes: stop.order.notes ?? null,
               customer: stop.order.customer
-                ? { fullName: stop.order.customer.fullName }
+                ? {
+                    fullName: stop.order.customer.fullName,
+                    phone: stop.order.customer.phone ?? null,
+                  }
                 : null,
               codAmount: Number(stop.order.codAmount),
               deliveryFee: Number(stop.order.deliveryFee ?? 0),

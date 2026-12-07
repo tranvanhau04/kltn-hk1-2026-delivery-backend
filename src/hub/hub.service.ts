@@ -21,61 +21,10 @@ import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { QueryHubPendingDto } from './dto/query-hub-pending.dto';
 import { ScanInboundDto } from './dto/scan-inbound.dto';
 import { SortReadyDto } from './dto/sort-ready.dto';
+import { isPointInGeoJson } from '../common/utils/geojson-zone.util';
 
 export type HubLookupActionHint =
   'READY_FOR_INBOUND' | 'READY_FOR_SORT' | 'NOT_HANDED_OVER' | 'ALREADY_SORTED' | 'NOT_ELIGIBLE';
-
-type Position = [number, number];
-
-function isPointInRing(lng: number, lat: number, ring: Position[]): boolean {
-  if (!Array.isArray(ring) || ring.length < 3) return false;
-  let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const xi = Number(ring[i]?.[0]);
-    const yi = Number(ring[i]?.[1]);
-    const xj = Number(ring[j]?.[0]);
-    const yj = Number(ring[j]?.[1]);
-    if (!Number.isFinite(xi) || !Number.isFinite(yi) || !Number.isFinite(xj) || !Number.isFinite(yj)) {
-      continue;
-    }
-    const intersects = yi > lat !== yj > lat && lng < ((xj - xi) * (lat - yi)) / (yj - yi) + xi;
-    if (intersects) inside = !inside;
-  }
-  return inside;
-}
-
-function isPointInPolygonCoords(lng: number, lat: number, rings: Position[][]): boolean {
-  if (!Array.isArray(rings) || rings.length === 0) return false;
-  if (!isPointInRing(lng, lat, rings[0])) return false;
-  // Exclude points inside polygon holes
-  for (let i = 1; i < rings.length; i++) {
-    if (isPointInRing(lng, lat, rings[i])) return false;
-  }
-  return true;
-}
-
-function isPointInGeoJson(lng: number, lat: number, rawGeoJson: string | null | undefined): boolean {
-  if (!rawGeoJson) return false;
-  try {
-    const parsed = JSON.parse(rawGeoJson) as {
-      type?: string;
-      geometry?: { type?: string; coordinates?: unknown };
-      coordinates?: unknown;
-    };
-    const geom = parsed.type === 'Feature' && parsed.geometry ? parsed.geometry : parsed;
-    if (geom.type === 'Polygon' && Array.isArray(geom.coordinates)) {
-      return isPointInPolygonCoords(lng, lat, geom.coordinates as Position[][]);
-    }
-    if (geom.type === 'MultiPolygon' && Array.isArray(geom.coordinates)) {
-      return (geom.coordinates as Position[][][]).some((poly) =>
-        isPointInPolygonCoords(lng, lat, poly),
-      );
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
 
 @Injectable()
 export class HubService {

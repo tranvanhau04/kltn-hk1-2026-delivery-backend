@@ -72,14 +72,10 @@ export class ReportsService {
   }
 
   async getDashboardStats() {
-    // Last-mile delivery statuses exclude pre-Hub first-mile orders & cancelled orders
+    // Delivery success rate denominator uses only terminal delivery outcomes (exclude in-flight NEW/ASSIGNED/IN_TRANSIT/RESCHEDULED)
     const lastMileStatuses = [
-      OrderStatus.NEW,
-      OrderStatus.ASSIGNED,
-      OrderStatus.IN_TRANSIT,
       OrderStatus.DELIVERED,
       OrderStatus.FAILED,
-      OrderStatus.RESCHEDULED,
       OrderStatus.RETURNING,
       OrderStatus.RETURNED,
     ];
@@ -199,12 +195,8 @@ export class ReportsService {
   async getKpis(period: 'week' | 'month' | 'custom', startDate?: string, endDate?: string) {
     const { start, end } = this.getDateRange(period, startDate, endDate);
     const lastMileStatuses = [
-      OrderStatus.NEW,
-      OrderStatus.ASSIGNED,
-      OrderStatus.IN_TRANSIT,
       OrderStatus.DELIVERED,
       OrderStatus.FAILED,
-      OrderStatus.RESCHEDULED,
       OrderStatus.RETURNING,
       OrderStatus.RETURNED,
     ];

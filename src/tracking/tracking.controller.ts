@@ -18,6 +18,7 @@ import { Stop } from '../entities/stop.entity';
 import { User, UserRole } from '../entities/user.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
 import { SimulationService } from './simulation.service';
+import { S3Service } from '../s3/s3.service';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
@@ -44,6 +45,8 @@ export class TrackingController {
     @Optional()
     @InjectRepository(ProofOfDelivery)
     private readonly podRepo?: Repository<ProofOfDelivery>,
+    @Optional()
+    private readonly s3Service?: S3Service,
   ) {}
 
   /**
@@ -308,68 +311,84 @@ export class TrackingController {
         status: route.status,
         polyline,
       },
-      stops: stops.map((s) => {
-        const pod = podMap.get(s.id);
-        const rescheduledDate = pod?.rescheduledDate ?? null;
-        const failureReason = pod?.failureReason ?? null;
-        const confirmedAt = pod?.confirmedAt ?? null;
-        return {
-          id: s.id,
-          routeId: s.routeId,
-          orderId: s.orderId,
-          sequenceNo: s.sequenceNo,
-          status: s.status,
-          arrivedAt: s.arrivedAt,
-          rescheduledDate,
-          failureReason,
-          confirmedAt,
-          pod: pod
-            ? {
-                id: pod.id,
-                stopId: pod.stopId,
-                failureReason: pod.failureReason,
-                rescheduledDate: pod.rescheduledDate,
-                confirmedAt: pod.confirmedAt,
-                photoUrl: pod.photoUrl,
-                codCollected: Number(pod.codCollected) || 0,
-              }
-            : null,
-          order: s.order
-            ? {
-                id: s.order.id,
-                code: s.order.code,
-                receiverName: s.order.receiverName,
-                receiverPhone: s.order.receiverPhone,
-                deliveryAddress: s.order.deliveryAddress,
-                latitude: Number(s.order.latitude),
-                longitude: Number(s.order.longitude),
-                lat: Number(s.order.latitude),
-                lng: Number(s.order.longitude),
-                weightKg: Number(s.order.weightKg ?? 0),
-                volumeM3: Number(s.order.volumeM3 ?? 0),
-                itemName: s.order.itemName ?? null,
-                customer: s.order.customer
-                  ? { fullName: s.order.customer.fullName }
-                  : null,
-                codAmount: Number(s.order.codAmount),
-                deliveryFee: Number(s.order.deliveryFee ?? 0),
-                insuranceFee: Number(s.order.insuranceFee ?? 0),
-                feePayer: s.order.feePayer ?? 'SENDER',
-                driverCollectAmount:
-                  s.order.driverCollectAmount !== undefined && s.order.driverCollectAmount !== null
-                    ? Number(s.order.driverCollectAmount)
-                    : Number(s.order.codAmount ?? 0),
-                codSettlementStatus: s.order.codSettlementStatus ?? 'NONE',
-                shortfallAmount: Number(s.order.shortfallAmount ?? 0),
-                status: s.order.status,
-                rescheduledDate,
-                failureReason,
-                confirmedAt,
-                createdAt: s.order.createdAt,
-              }
-            : null,
-        };
-      }),
+      stops: await Promise.all(
+        stops.map(async (s) => {
+          const pod = podMap.get(s.id);
+          const rescheduledDate = pod?.rescheduledDate ?? null;
+          const failureReason = pod?.failureReason ?? null;
+          const confirmedAt = pod?.confirmedAt ?? null;
+          const presignedPhotoUrl =
+            pod?.photoUrl && this.s3Service
+              ? await this.s3Service.getPresignedUrl(pod.photoUrl).catch(() => pod.photoUrl)
+              : (pod?.photoUrl ?? null);
+          return {
+            id: s.id,
+            routeId: s.routeId,
+            orderId: s.orderId,
+            sequenceNo: s.sequenceNo,
+            status: s.status,
+            arrivedAt: s.arrivedAt,
+            rescheduledDate,
+            failureReason,
+            confirmedAt,
+            pod: pod
+              ? {
+                  id: pod.id,
+                  stopId: pod.stopId,
+                  failureReason: pod.failureReason,
+                  rescheduledDate: pod.rescheduledDate,
+                  confirmedAt: pod.confirmedAt,
+                  photoUrl: presignedPhotoUrl,
+                  codCollected: Number(pod.codCollected) || 0,
+                }
+              : null,
+            order: s.order
+              ? {
+                  id: s.order.id,
+                  code: s.order.code,
+                  senderName: s.order.senderName ?? null,
+                  senderPhone: s.order.senderPhone ?? null,
+                  pickupAddress: s.order.pickupAddress ?? null,
+                  receiverName: s.order.receiverName,
+                  receiverPhone: s.order.receiverPhone,
+                  deliveryAddress: s.order.deliveryAddress,
+                  latitude: Number(s.order.latitude),
+                  longitude: Number(s.order.longitude),
+                  lat: Number(s.order.latitude),
+                  lng: Number(s.order.longitude),
+                  weightKg: Number(s.order.weightKg ?? 0),
+                  volumeM3: Number(s.order.volumeM3 ?? 0),
+                  itemName: s.order.itemName ?? null,
+                  serviceType: s.order.serviceType ?? null,
+                  pickupMethod: s.order.pickupMethod ?? null,
+                  declaredValue: Number(s.order.declaredValue ?? 0),
+                  notes: s.order.notes ?? null,
+                  customer: s.order.customer
+                    ? {
+                        fullName: s.order.customer.fullName,
+                        phone: s.order.customer.phone ?? null,
+                      }
+                    : null,
+                  codAmount: Number(s.order.codAmount),
+                  deliveryFee: Number(s.order.deliveryFee ?? 0),
+                  insuranceFee: Number(s.order.insuranceFee ?? 0),
+                  feePayer: s.order.feePayer ?? 'SENDER',
+                  driverCollectAmount:
+                    s.order.driverCollectAmount !== undefined && s.order.driverCollectAmount !== null
+                      ? Number(s.order.driverCollectAmount)
+                      : Number(s.order.codAmount ?? 0),
+                  codSettlementStatus: s.order.codSettlementStatus ?? 'NONE',
+                  shortfallAmount: Number(s.order.shortfallAmount ?? 0),
+                  status: s.order.status,
+                  rescheduledDate,
+                  failureReason,
+                  confirmedAt,
+                  createdAt: s.order.createdAt,
+                }
+              : null,
+          };
+        }),
+      ),
       orders: stops
         .filter((s) => s.order)
         .map((s) => {

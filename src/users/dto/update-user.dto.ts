@@ -12,7 +12,7 @@ export class UpdateUserDto {
 
   @IsOptional()
   @IsString({ message: 'Phone number must be a string' })
-  @Matches(/^(0|\+84)[3|5|7|8|9][0-9]{8}$/, {
+  @Matches(/^(0|\+84)[35789][0-9]{8}$/, {
     message:
       'Phone must be a valid Vietnamese mobile number (10 digits starting with 03, 05, 07, 08, 09)',
   })
