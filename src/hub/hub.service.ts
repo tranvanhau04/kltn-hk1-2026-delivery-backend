@@ -615,8 +615,7 @@ export class HubService {
             : typeof this.zoneRepo?.find === 'function'
               ? await this.zoneRepo.find()
               : [];
-        resolvedZone =
-          allZones.find((z) => isPointInGeoJson(lng, lat, z.boundaryGeoJson)) ?? null;
+        resolvedZone = allZones.find((z) => isPointInGeoJson(lng, lat, z.boundaryGeoJson)) ?? null;
       }
 
       const now = new Date();

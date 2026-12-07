@@ -1,7 +1,8 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
+import type { Cache } from 'cache-manager';
 import { DataSource, Repository } from 'typeorm';
 import { PickupsService } from './pickups.service';
-import { PickupTask, PickupTaskStatus } from '../entities/pickup-task.entity';
+import { PickupTask } from '../entities/pickup-task.entity';
 import { Order, OrderStatus, PickupMethod } from '../entities/order.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
@@ -36,11 +37,11 @@ const ZONE_GO_VAP_GEOJSON = JSON.stringify({
   type: 'Polygon',
   coordinates: [
     [
-      [106.64, 10.80],
-      [106.71, 10.80],
+      [106.64, 10.8],
+      [106.71, 10.8],
       [106.71, 10.86],
       [106.64, 10.86],
-      [106.64, 10.80],
+      [106.64, 10.8],
     ],
   ],
 });
@@ -140,7 +141,7 @@ describe('PickupsService – Capacity Control & First-Mile VRP Auto-Dispatch', (
       currentPickupWeightKg: string;
       currentPickupVolumeM3: string;
     }>;
-    queryRunner?: any;
+    queryRunner?: unknown;
     cacheDel?: jest.Mock;
   }) => {
     const orders = opts.orders ?? [];
@@ -196,7 +197,7 @@ describe('PickupsService – Capacity Control & First-Mile VRP Auto-Dispatch', (
       createQueryRunner: jest.fn(() => opts.queryRunner),
     } as unknown as DataSource;
 
-    const cacheManager = opts.cacheDel ? { del: opts.cacheDel } : undefined;
+    const cacheManager = opts.cacheDel ? ({ del: opts.cacheDel } as unknown as Cache) : undefined;
 
     return new PickupsService(
       dataSource,
@@ -211,7 +212,7 @@ describe('PickupsService – Capacity Control & First-Mile VRP Auto-Dispatch', (
         uploadFile: jest.fn(),
         deleteFileWithRetry: jest.fn(),
       } as unknown as S3Service,
-      cacheManager as any,
+      cacheManager,
       zoneRepo,
       zoneDriverRepo,
       new PureCvrpSolver(),
@@ -275,10 +276,26 @@ describe('PickupsService – Capacity Control & First-Mile VRP Auto-Dispatch', (
 
   describe('findAvailableDrivers()', () => {
     it('returns real-time remaining capacity, prefers matching Zone driver, and flags BUSY/overweight drivers', async () => {
-      const zGoVap = { id: 'zone-gv', name: 'Zone Gò Vấp', boundaryGeoJson: ZONE_GO_VAP_GEOJSON } as Zone;
-      const dZone = makeDriver({ userId: 'drv-zone', maxWeightKg: 50, currentShiftStatus: DriverShiftStatus.ONLINE_READY });
-      const dBusy = makeDriver({ userId: 'drv-busy', maxWeightKg: 50, currentShiftStatus: DriverShiftStatus.BUSY });
-      const dFull = makeDriver({ userId: 'drv-full', maxWeightKg: 20, currentShiftStatus: DriverShiftStatus.ONLINE_READY });
+      const zGoVap = {
+        id: 'zone-gv',
+        name: 'Zone Gò Vấp',
+        boundaryGeoJson: ZONE_GO_VAP_GEOJSON,
+      } as Zone;
+      const dZone = makeDriver({
+        userId: 'drv-zone',
+        maxWeightKg: 50,
+        currentShiftStatus: DriverShiftStatus.ONLINE_READY,
+      });
+      const dBusy = makeDriver({
+        userId: 'drv-busy',
+        maxWeightKg: 50,
+        currentShiftStatus: DriverShiftStatus.BUSY,
+      });
+      const dFull = makeDriver({
+        userId: 'drv-full',
+        maxWeightKg: 20,
+        currentShiftStatus: DriverShiftStatus.ONLINE_READY,
+      });
 
       const service = buildService({
         drivers: [dBusy, dFull, dZone],
@@ -290,8 +307,18 @@ describe('PickupsService – Capacity Control & First-Mile VRP Auto-Dispatch', (
         zones: [zGoVap],
         zoneDrivers: [{ zoneId: 'zone-gv', driverId: 'drv-zone' } as ZoneDriver],
         loadRows: [
-          { driverId: 'drv-zone', activePickupCount: '2', currentPickupWeightKg: '10', currentPickupVolumeM3: '0.05' },
-          { driverId: 'drv-full', activePickupCount: '3', currentPickupWeightKg: '18', currentPickupVolumeM3: '0.1' },
+          {
+            driverId: 'drv-zone',
+            activePickupCount: '2',
+            currentPickupWeightKg: '10',
+            currentPickupVolumeM3: '0.05',
+          },
+          {
+            driverId: 'drv-full',
+            activePickupCount: '3',
+            currentPickupWeightKg: '18',
+            currentPickupVolumeM3: '0.1',
+          },
         ],
       });
 
@@ -322,13 +349,35 @@ describe('PickupsService – Capacity Control & First-Mile VRP Auto-Dispatch', (
 
   describe('autoAssignPreview()', () => {
     it('groups multiple orders from the same Shop into 1 stop and prioritizes matching Zone driver', async () => {
-      const zGoVap = { id: 'zone-gv', name: 'Zone Gò Vấp', boundaryGeoJson: ZONE_GO_VAP_GEOJSON } as Zone;
+      const zGoVap = {
+        id: 'zone-gv',
+        name: 'Zone Gò Vấp',
+        boundaryGeoJson: ZONE_GO_VAP_GEOJSON,
+      } as Zone;
       const zQ1 = { id: 'zone-q1', name: 'Zone Quận 1', boundaryGeoJson: ZONE_Q1_GEOJSON } as Zone;
 
       // 3 orders at the exact same Shop in Gò Vấp (within 20m)
-      const o1 = makeOrder({ id: 'o1', code: 'SE-1', weightKg: 4, pickupLatitude: 10.8250, pickupLongitude: 106.6850 });
-      const o2 = makeOrder({ id: 'o2', code: 'SE-2', weightKg: 6, pickupLatitude: 10.8251, pickupLongitude: 106.6850 });
-      const o3 = makeOrder({ id: 'o3', code: 'SE-3', weightKg: 5, pickupLatitude: 10.8250, pickupLongitude: 106.6851 });
+      const o1 = makeOrder({
+        id: 'o1',
+        code: 'SE-1',
+        weightKg: 4,
+        pickupLatitude: 10.825,
+        pickupLongitude: 106.685,
+      });
+      const o2 = makeOrder({
+        id: 'o2',
+        code: 'SE-2',
+        weightKg: 6,
+        pickupLatitude: 10.8251,
+        pickupLongitude: 106.685,
+      });
+      const o3 = makeOrder({
+        id: 'o3',
+        code: 'SE-3',
+        weightKg: 5,
+        pickupLatitude: 10.825,
+        pickupLongitude: 106.6851,
+      });
 
       const dGoVap = makeDriver({ userId: 'drv-gv', maxWeightKg: 50 });
       const dQ1 = makeDriver({ userId: 'drv-q1', maxWeightKg: 80 });

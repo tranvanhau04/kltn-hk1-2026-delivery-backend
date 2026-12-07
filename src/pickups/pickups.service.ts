@@ -189,10 +189,7 @@ function isValidCoordinate(lat: unknown, lng: unknown): boolean {
 }
 
 function normalizeTextKey(value: string | null | undefined): string {
-  return (value ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, ' ');
+  return (value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
 interface PickupBatchStop {
@@ -843,7 +840,9 @@ export class PickupsService {
           currentPickupVolumeM3: 0,
         };
         const maxWeightKg = Number(driver.maxWeightKg);
-        const remainingWeightKg = round2(Math.max(0, maxWeightKg - currentLoad.currentPickupWeightKg));
+        const remainingWeightKg = round2(
+          Math.max(0, maxWeightKg - currentLoad.currentPickupWeightKg),
+        );
         const orderWeightKg = Number(order.weightKg ?? 0);
 
         if (orderWeightKg > remainingWeightKg + 0.001) {
@@ -1216,9 +1215,7 @@ export class PickupsService {
     file?: Express.Multer.File,
   ) {
     const validatedPhotoUrl =
-      !file && dto.pickupPhotoUrl?.trim()
-        ? this.validatePickupPhotoUrl(dto.pickupPhotoUrl)
-        : null;
+      !file && dto.pickupPhotoUrl?.trim() ? this.validatePickupPhotoUrl(dto.pickupPhotoUrl) : null;
 
     let uploadedKey: string | null = null;
     if (file) {
@@ -1585,10 +1582,9 @@ export class PickupsService {
     const { drivers, targetHub } = await this.loadDriversForHub(query.depotId);
     const { zones, zoneById, driverZoneIdsMap } = await this.loadZonesAndDriverMapping();
 
-    const detectedZone =
-      isValidCoordinate(query.pickupLat, query.pickupLng)
-        ? findZoneForPoint(Number(query.pickupLat), Number(query.pickupLng), zones)
-        : null;
+    const detectedZone = isValidCoordinate(query.pickupLat, query.pickupLng)
+      ? findZoneForPoint(Number(query.pickupLat), Number(query.pickupLng), zones)
+      : null;
 
     const driverIds = drivers.map((d) => d.userId);
     const [userMap, loadMap] = await Promise.all([
@@ -1706,10 +1702,7 @@ export class PickupsService {
     const totalW = round2(orders.reduce((s, o) => s + Number(o.weightKg), 0));
     const totalV = round3(orders.reduce((s, o) => s + Number(o.volumeM3 ?? 0), 0));
 
-    if (
-      totalW <= maxWeightKg + 0.001 &&
-      (maxVolumeM3 <= 0 || totalV <= maxVolumeM3 + 0.0001)
-    ) {
+    if (totalW <= maxWeightKg + 0.001 && (maxVolumeM3 <= 0 || totalV <= maxVolumeM3 + 0.0001)) {
       return [
         {
           ...base,
@@ -1791,14 +1784,14 @@ export class PickupsService {
         const distKm = haversineKm(g.latitude, g.longitude, lat, lng);
         const sameRadius = distKm <= SHOP_GROUP_RADIUS_KM;
         const sameCustomer = Boolean(customerId && g.customerId && customerId === g.customerId);
-        const sameAddress = Boolean(normAddr && g.normalizedAddress && normAddr === g.normalizedAddress);
-        const samePhone = Boolean(normPhone && g.normalizedPhone && normPhone === g.normalizedPhone);
+        const sameAddress = Boolean(
+          normAddr && g.normalizedAddress && normAddr === g.normalizedAddress,
+        );
+        const samePhone = Boolean(
+          normPhone && g.normalizedPhone && normPhone === g.normalizedPhone,
+        );
 
-        if (
-          sameRadius ||
-          (sameCustomer && sameAddress) ||
-          (sameAddress && samePhone)
-        ) {
+        if (sameRadius || (sameCustomer && sameAddress) || (sameAddress && samePhone)) {
           matchedGroup = g;
           break;
         }
@@ -1807,10 +1800,8 @@ export class PickupsService {
       if (matchedGroup) {
         matchedGroup.orders.push(order);
         const count = matchedGroup.orders.length;
-        matchedGroup.latitude =
-          (matchedGroup.latitude * (count - 1) + lat) / count;
-        matchedGroup.longitude =
-          (matchedGroup.longitude * (count - 1) + lng) / count;
+        matchedGroup.latitude = (matchedGroup.latitude * (count - 1) + lat) / count;
+        matchedGroup.longitude = (matchedGroup.longitude * (count - 1) + lng) / count;
       } else {
         groups.push({
           shopKey: `shop-${groups.length + 1}`,
@@ -1925,7 +1916,8 @@ export class PickupsService {
             senderName: order.senderName || order.customer?.fullName || null,
             pickupAddress: order.pickupAddress,
             weightKg: Number(order.weightKg ?? 0),
-            reason: 'Đơn hình thức khách tự gửi tại Hub (DROP_OFF_AT_HUB), không cần tài xế lấy hàng',
+            reason:
+              'Đơn hình thức khách tự gửi tại Hub (DROP_OFF_AT_HUB), không cần tài xế lấy hàng',
           });
           continue;
         }
@@ -2013,8 +2005,7 @@ export class PickupsService {
         continue;
       }
 
-      const resolvedHubId =
-        order.pickupDepotId || dto.depotId?.trim() || order.depotId || null;
+      const resolvedHubId = order.pickupDepotId || dto.depotId?.trim() || order.depotId || null;
       if (!resolvedHubId) {
         unassignedOrders.push({
           orderId: order.id,
@@ -2385,7 +2376,9 @@ export class PickupsService {
         const projectedWeightKg = round2(ds.currentPickupWeightKg + addedWeightKg);
         const remainingWeightKgAfter = round2(Math.max(0, ds.maxWeightKg - projectedWeightKg));
         const utilizationPercent =
-          ds.maxWeightKg > 0 ? Math.min(100, Math.round((projectedWeightKg / ds.maxWeightKg) * 100)) : 0;
+          ds.maxWeightKg > 0
+            ? Math.min(100, Math.round((projectedWeightKg / ds.maxWeightKg) * 100))
+            : 0;
 
         const orderIds = stops.flatMap((st) => st.orders.map((o) => o.id));
         const matchedZoneNames = Array.from(
@@ -2430,9 +2423,7 @@ export class PickupsService {
     });
 
     const assignedOrdersCount = plans.reduce((s, p) => s + p.totalOrdersCount, 0);
-    const totalEstimatedDistanceKm = round2(
-      plans.reduce((s, p) => s + p.estimatedDistanceKm, 0),
-    );
+    const totalEstimatedDistanceKm = round2(plans.reduce((s, p) => s + p.estimatedDistanceKm, 0));
 
     return {
       summary: {
@@ -2624,17 +2615,17 @@ export class PickupsService {
         };
         const maxWeightKg = round2(Number(driver.maxWeightKg ?? 0));
         const maxVolumeM3 = round3(Number(driver.maxVolumeM3 ?? 0));
-        const remainingWeightKg = round2(Math.max(0, maxWeightKg - currentLoad.currentPickupWeightKg));
+        const remainingWeightKg = round2(
+          Math.max(0, maxWeightKg - currentLoad.currentPickupWeightKg),
+        );
         const remainingVolumeM3 =
-          maxVolumeM3 > 0 ? round3(Math.max(0, maxVolumeM3 - currentLoad.currentPickupVolumeM3)) : 0;
+          maxVolumeM3 > 0
+            ? round3(Math.max(0, maxVolumeM3 - currentLoad.currentPickupVolumeM3))
+            : 0;
 
         const groupOrders = group.orderIds.map((oid) => orderMap.get(oid)!);
-        const addedWeightKg = round2(
-          groupOrders.reduce((s, o) => s + Number(o.weightKg ?? 0), 0),
-        );
-        const addedVolumeM3 = round3(
-          groupOrders.reduce((s, o) => s + Number(o.volumeM3 ?? 0), 0),
-        );
+        const addedWeightKg = round2(groupOrders.reduce((s, o) => s + Number(o.weightKg ?? 0), 0));
+        const addedVolumeM3 = round3(groupOrders.reduce((s, o) => s + Number(o.volumeM3 ?? 0), 0));
 
         if (addedWeightKg > remainingWeightKg + 0.001) {
           throw new ConflictException(
@@ -2664,9 +2655,7 @@ export class PickupsService {
             driver.depotId ||
             order.depotId;
           if (!resolvedHubId) {
-            throw new BadRequestException(
-              `Không xác định được Hub đích cho đơn ${order.code}`,
-            );
+            throw new BadRequestException(`Không xác định được Hub đích cho đơn ${order.code}`);
           }
           const targetHub = depotMap.get(resolvedHubId);
           if (!targetHub) {

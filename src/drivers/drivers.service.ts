@@ -1278,14 +1278,10 @@ export class DriversService {
     const availableDepotNames = allDepots.map((d) => d.name).filter(Boolean);
 
     const dbEmails = new Set(
-      existingUsers
-        .map((u) => (u.email || '').trim().toLowerCase())
-        .filter((e) => e.length > 0),
+      existingUsers.map((u) => (u.email || '').trim().toLowerCase()).filter((e) => e.length > 0),
     );
     const dbPhones = new Set(
-      existingUsers
-        .map((u) => (u.phone || '').trim())
-        .filter((p) => p.length > 0),
+      existingUsers.map((u) => (u.phone || '').trim()).filter((p) => p.length > 0),
     );
     const dbPlates = new Set(
       existingDrivers.map((d) => (d.licensePlate || '').trim().toUpperCase()),

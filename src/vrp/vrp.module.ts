@@ -26,11 +26,6 @@ import { ZoneDriver } from '../entities/zone-driver.entity';
     GraphService,
     MaxFlowService,
   ],
-  exports: [
-    OsrmDistanceStrategy,
-    HaversineFallbackStrategy,
-    PureCvrpSolver,
-    VrpService,
-  ],
+  exports: [OsrmDistanceStrategy, HaversineFallbackStrategy, PureCvrpSolver, VrpService],
 })
 export class VrpModule {}

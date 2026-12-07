@@ -907,9 +907,7 @@ export class PureCvrpSolver {
     const availableVehicles = vehicles.filter(
       (v) =>
         Number(v.maxWeightKg) > 0 &&
-        (v.maxVolumeM3 === undefined ||
-          Number(v.maxVolumeM3) >= 0 ||
-          isNaN(Number(v.maxVolumeM3))),
+        (v.maxVolumeM3 === undefined || Number(v.maxVolumeM3) >= 0 || isNaN(Number(v.maxVolumeM3))),
     );
 
     if (availableVehicles.length === 0) {
@@ -951,9 +949,7 @@ export class PureCvrpSolver {
 
     // Filter individual stops that exceed global maximum vehicle capacity
     const maxGlobalWeight = Math.max(...availableVehicles.map((v) => Number(v.maxWeightKg)));
-    const maxGlobalVolume = Math.max(
-      ...availableVehicles.map((v) => Number(v.maxVolumeM3 ?? 0)),
-    );
+    const maxGlobalVolume = Math.max(...availableVehicles.map((v) => Number(v.maxVolumeM3 ?? 0)));
 
     const feasibleStops: PureCvrpStop[] = [];
     for (const stop of stops) {
@@ -1076,11 +1072,7 @@ export class PureCvrpSolver {
         const w = Number(stop.weightKg);
         const v = Number(stop.volumeM3 ?? 0);
         const volumeOk = !enforceVolumeInPacking || maxV <= 0 || runningV + v <= maxV + 0.0001;
-        if (
-          stopsToKeep.length < maxStopsPerVehicle &&
-          runningW + w <= maxW + 0.001 &&
-          volumeOk
-        ) {
+        if (stopsToKeep.length < maxStopsPerVehicle && runningW + w <= maxW + 0.001 && volumeOk) {
           stopsToKeep.push(stop);
           runningW += w;
           runningV += v;

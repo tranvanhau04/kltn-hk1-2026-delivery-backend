@@ -57,7 +57,8 @@ import { SettlementsModule } from './settlements/settlements.module';
 
         const baseSocketOptions = {
           connectTimeout: 2500,
-          reconnectStrategy: (retries: number) => (retries > 5 ? false : Math.min(retries * 300, 1500)),
+          reconnectStrategy: (retries: number) =>
+            retries > 5 ? false : Math.min(retries * 300, 1500),
         };
 
         let storeOptions: Parameters<typeof redisStore>[0];
@@ -93,15 +94,17 @@ import { SettlementsModule } from './settlements/settlements.module';
           const store = await redisStore(storeOptions);
           if (store?.client && typeof store.client.on === 'function') {
             store.client.on('error', (err: Error) => {
-              logger.warn(`[RedisCache] Redis client error (non-fatal): ${err?.message || err}`);
+              const msg = err instanceof Error ? err.message : String(err);
+              logger.warn(`[RedisCache] Redis client error (non-fatal): ${msg}`);
             });
           }
           return {
             store: () => store,
           };
         } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
           logger.warn(
-            `[RedisCache] Không thể kết nối Redis (${(err as Error)?.message || err}). Fallback sang in-memory cache.`,
+            `[RedisCache] Không thể kết nối Redis (${msg}). Fallback sang in-memory cache.`,
           );
           return {
             ttl: 60 * 1000,

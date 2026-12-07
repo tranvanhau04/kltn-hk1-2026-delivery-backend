@@ -13,13 +13,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, Brackets } from 'typeorm';
 import * as xlsx from 'xlsx';
 import * as crypto from 'crypto';
-import {
-  CodSettlementStatus,
-  FeePayer,
-  Order,
-  OrderSource,
-  OrderStatus,
-} from '../entities/order.entity';
+import { CodSettlementStatus, Order, OrderSource, OrderStatus } from '../entities/order.entity';
 import { Depot } from '../entities/depot.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Stop } from '../entities/stop.entity';
@@ -293,10 +287,18 @@ export class OrdersService {
       .leftJoinAndSelect('order.customer', 'customer')
       .leftJoin('stops', 'stop', 'stop.order_id = order.id')
       .leftJoin('routes', 'route', 'route.id = stop.route_id')
-      .leftJoin('users', 'driver_user', 'driver_user.id = COALESCE(route.driver_id, order.driver_id)')
+      .leftJoin(
+        'users',
+        'driver_user',
+        'driver_user.id = COALESCE(route.driver_id, order.driver_id)',
+      )
       .leftJoin('drivers', 'delivery_driver', 'delivery_driver.user_id = driver_user.id')
       .leftJoin('users', 'pickup_driver_user', 'pickup_driver_user.id = order.pickup_driver_id')
-      .leftJoin('drivers', 'pickup_driver_tbl', 'pickup_driver_tbl.user_id = order.pickup_driver_id')
+      .leftJoin(
+        'drivers',
+        'pickup_driver_tbl',
+        'pickup_driver_tbl.user_id = order.pickup_driver_id',
+      )
       .leftJoin('zones', 'zone_tbl', 'zone_tbl.id = order.zone_id')
       .addSelect('driver_user.full_name', 'driverName')
       .addSelect('driver_user.phone', 'driverPhone')
@@ -313,19 +315,22 @@ export class OrdersService {
       throw new NotFoundException(`Không tìm thấy đơn hàng với ID: ${id}`);
     }
     const order = entities[0];
-    const rawItem = (raw as Array<
-      RawOrderWithDriver & {
-        driverPhone?: string | null;
-        driverLicensePlate?: string | null;
-        pickupDriverName?: string | null;
-        pickupDriverPhone?: string | null;
-        pickupDriverLicensePlate?: string | null;
-        zoneName?: string | null;
-      }
-    >)[0];
+    const rawItem = (
+      raw as Array<
+        RawOrderWithDriver & {
+          driverPhone?: string | null;
+          driverLicensePlate?: string | null;
+          pickupDriverName?: string | null;
+          pickupDriverPhone?: string | null;
+          pickupDriverLicensePlate?: string | null;
+          zoneName?: string | null;
+        }
+      >
+    )[0];
 
     const driverName: string | null = rawItem?.driverName ?? rawItem?.driver_user_full_name ?? null;
-    const driverId: string | null = rawItem?.driverId ?? rawItem?.route_driver_id ?? order.driverId ?? null;
+    const driverId: string | null =
+      rawItem?.driverId ?? rawItem?.route_driver_id ?? order.driverId ?? null;
 
     // Fetch chronological status timeline
     const historyRows = await this.historyRepo.find({

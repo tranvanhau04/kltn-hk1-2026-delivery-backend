@@ -45,9 +45,7 @@ export function computeDriverCollectAmount(
   return roundMoney(cod);
 }
 
-export function deriveInitialCodSettlementStatus(
-  driverCollectAmount: number,
-): CodSettlementStatus {
+export function deriveInitialCodSettlementStatus(driverCollectAmount: number): CodSettlementStatus {
   return roundMoney(driverCollectAmount) > 0
     ? CodSettlementStatus.PENDING_COLLECTION
     : CodSettlementStatus.NONE;

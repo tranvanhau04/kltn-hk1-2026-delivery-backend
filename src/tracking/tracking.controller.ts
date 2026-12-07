@@ -374,7 +374,8 @@ export class TrackingController {
                   insuranceFee: Number(s.order.insuranceFee ?? 0),
                   feePayer: s.order.feePayer ?? 'SENDER',
                   driverCollectAmount:
-                    s.order.driverCollectAmount !== undefined && s.order.driverCollectAmount !== null
+                    s.order.driverCollectAmount !== undefined &&
+                    s.order.driverCollectAmount !== null
                       ? Number(s.order.driverCollectAmount)
                       : Number(s.order.codAmount ?? 0),
                   codSettlementStatus: s.order.codSettlementStatus ?? 'NONE',

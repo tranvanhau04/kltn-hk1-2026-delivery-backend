@@ -977,9 +977,7 @@ export class SettlementsService {
 
     if (search) {
       const like = `%${search}%`;
-      whereClauses.push(
-        '(u.full_name LIKE ? OR u.phone LIKE ? OR COALESCE(u.email, \'\') LIKE ?)',
-      );
+      whereClauses.push("(u.full_name LIKE ? OR u.phone LIKE ? OR COALESCE(u.email, '') LIKE ?)");
       params.push(like, like, like);
     }
 

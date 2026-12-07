@@ -1,12 +1,7 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { HaversineFallbackStrategy } from './strategies/haversine-fallback.strategy';
 import { OsrmDistanceStrategy } from './strategies/osrm-distance.strategy';
-import {
-  PureCvrpSolver,
-  PureCvrpStop,
-  PureCvrpVehicle,
-  VRP_CONFIG,
-} from './pure-cvrp.solver';
+import { PureCvrpSolver, PureCvrpStop, PureCvrpVehicle, VRP_CONFIG } from './pure-cvrp.solver';
 
 export { VRP_CONFIG };
 
