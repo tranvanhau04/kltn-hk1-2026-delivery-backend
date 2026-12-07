@@ -5,15 +5,22 @@
  */
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { ShiftsService } from './shifts.service';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { Route } from '../entities/route.entity';
 import { Stop } from '../entities/stop.entity';
 import { CodSettlementStatus, FeePayer, Order, OrderStatus } from '../entities/order.entity';
+import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Depot } from '../entities/depot.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
+import { PickupTask, PickupTaskStatus } from '../entities/pickup-task.entity';
 import { DataSource } from 'typeorm';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { UserRole } from '../entities/user.entity';
@@ -137,6 +144,11 @@ describe('ShiftsService', () => {
     findOne: jest.fn(),
   };
 
+  const mockPickupTaskRepo = {
+    count: jest.fn().mockResolvedValue(0),
+    find: jest.fn().mockResolvedValue([]),
+  };
+
   const mockEntityManager = {
     // eslint-disable-next-line @typescript-eslint/no-unsafe-return
     findOne: jest.fn((_entity: unknown, options: unknown) => mockShiftRepo.findOne(options)),
@@ -167,6 +179,7 @@ describe('ShiftsService', () => {
         { provide: getRepositoryToken(Order), useValue: mockOrderRepo },
         { provide: getRepositoryToken(Depot), useValue: mockDepotRepo },
         { provide: getRepositoryToken(ProofOfDelivery), useValue: mockPodRepo },
+        { provide: getRepositoryToken(PickupTask), useValue: mockPickupTaskRepo },
         { provide: DataSource, useValue: mockDataSource },
       ],
     }).compile();
@@ -183,6 +196,8 @@ describe('ShiftsService', () => {
     mockRouteRepo.find.mockResolvedValue([]);
     mockPodRepo.findBy.mockResolvedValue([]);
     mockStopRepo.count.mockResolvedValue(0);
+    mockPickupTaskRepo.count.mockResolvedValue(0);
+    mockPickupTaskRepo.find.mockResolvedValue([]);
   });
 
   // ─── openShift() ──────────────────────────────────────────────────────────────
@@ -421,6 +436,78 @@ describe('ShiftsService', () => {
 
       expect(result.summary.pendingStopsWarning).toBe('Còn 2 điểm dừng chưa hoàn thành');
       expect(result.summary.codDifference).toBe(0);
+    });
+
+    it('should throw ConflictException when driver still holds PICKED_UP parcels', async () => {
+      const openShift = makeMockShift({ status: ShiftStatus.OPEN });
+      mockDriverRepo.findOne.mockResolvedValue(makeMockDriver());
+      mockShiftRepo.findOne.mockResolvedValue(openShift);
+      mockPickupTaskRepo.count.mockResolvedValueOnce(1);
+
+      await expect(
+        service.closeShiftById('shift-uuid-1', { codSubmitted: 0 }, makeDriverJwt()),
+      ).rejects.toThrow(ConflictException);
+    });
+
+    it('should release ASSIGNED/PICKING_UP pickup tasks to CANCELLED and revert orders to CONFIRMED on shift close', async () => {
+      const openShift = makeMockShift({ status: ShiftStatus.OPEN, codCollected: 0 });
+      mockDriverRepo.findOne.mockResolvedValue(makeMockDriver());
+      mockShiftRepo.findOne.mockResolvedValue(openShift);
+      mockShiftRepo.save.mockImplementation((s: Shift) => Promise.resolve(s));
+      mockDriverRepo.update.mockResolvedValue({});
+      mockPickupTaskRepo.count.mockResolvedValueOnce(0);
+      mockPickupTaskRepo.find.mockResolvedValueOnce([
+        {
+          id: 'pt-1',
+          orderId: 'order-pickup-1',
+          driverId: 'user-driver-1',
+          status: PickupTaskStatus.ASSIGNED,
+        },
+        {
+          id: 'pt-2',
+          orderId: 'order-pickup-2',
+          driverId: 'user-driver-1',
+          status: PickupTaskStatus.PICKING_UP,
+        },
+      ]);
+
+      const result = await service.closeShiftById(
+        'shift-uuid-1',
+        { codSubmitted: 0 },
+        makeDriverJwt(),
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.summary.releasedPickupsCount).toBe(2);
+      expect(mockEntityManager.update).toHaveBeenCalledWith(
+        PickupTask,
+        expect.anything(),
+        expect.objectContaining({
+          status: PickupTaskStatus.CANCELLED,
+          activeOrderId: null,
+        }),
+      );
+      expect(mockEntityManager.update).toHaveBeenCalledWith(
+        Order,
+        expect.anything(),
+        expect.objectContaining({
+          status: OrderStatus.CONFIRMED,
+          pickupDriverId: null,
+        }),
+      );
+      expect(mockEntityManager.save).toHaveBeenCalledWith(
+        OrderStatusHistory,
+        expect.arrayContaining([
+          expect.objectContaining({
+            orderId: 'order-pickup-1',
+            status: OrderStatus.CONFIRMED,
+          }),
+          expect.objectContaining({
+            orderId: 'order-pickup-2',
+            status: OrderStatus.CONFIRMED,
+          }),
+        ]),
+      );
     });
   });
 

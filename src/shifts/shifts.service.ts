@@ -246,6 +246,72 @@ export class ShiftsService {
         }
       }
 
+      // 3c. Giải phóng các nhiệm vụ lấy hàng chưa lấy (ASSIGNED / PICKING_UP) về hàng chờ để điều phối gán tài xế khác
+      let releasedPickupsCount = 0;
+      const pendingPickupTasks =
+        typeof manager.find === 'function'
+          ? await manager.find(PickupTask, {
+              where: {
+                driverId: driver.userId,
+                status: In([PickupTaskStatus.ASSIGNED, PickupTaskStatus.PICKING_UP]),
+              },
+            })
+          : this.pickupTaskRepo && typeof this.pickupTaskRepo.find === 'function'
+            ? await this.pickupTaskRepo.find({
+                where: {
+                  driverId: driver.userId,
+                  status: In([PickupTaskStatus.ASSIGNED, PickupTaskStatus.PICKING_UP]),
+                },
+              })
+            : [];
+
+      if (pendingPickupTasks.length > 0) {
+        const now = new Date();
+        const taskIds = pendingPickupTasks.map((t) => t.id);
+        const orderIds = Array.from(
+          new Set(
+            pendingPickupTasks.map((t) => t.orderId).filter((id): id is string => Boolean(id)),
+          ),
+        );
+
+        await manager.update(
+          PickupTask,
+          { id: In(taskIds) },
+          {
+            status: PickupTaskStatus.CANCELLED,
+            activeOrderId: null,
+            failureReason: 'Tài xế đóng ca trước khi lấy hàng',
+            updatedAt: now,
+          },
+        );
+
+        if (orderIds.length > 0) {
+          await manager.update(
+            Order,
+            {
+              id: In(orderIds),
+              status: In([OrderStatus.PICKUP_ASSIGNED, OrderStatus.PICKING_UP]),
+            },
+            {
+              status: OrderStatus.CONFIRMED,
+              pickupDriverId: null,
+              updatedAt: now,
+            },
+          );
+
+          const pickupHistoryEntries = orderIds.map((orderId) => ({
+            id: uuidv4(),
+            orderId,
+            status: OrderStatus.CONFIRMED,
+            note: 'Tài xế đóng ca trước khi lấy hàng — hoàn đơn về hàng chờ điều phối lấy hàng',
+            createdAt: now,
+          }));
+          await manager.save(OrderStatusHistory, pickupHistoryEntries);
+        }
+
+        releasedPickupsCount = pendingPickupTasks.length;
+      }
+
       // 4. Kiểm tra stops còn pending & hoàn đơn chưa giao về kho điều phối
       let pendingStopsCount = 0;
       const activeRoute = await this.routeRepo
@@ -335,6 +401,7 @@ export class ShiftsService {
           codCollected,
           codSubmitted,
           codDifference,
+          releasedPickupsCount,
           pendingStopsWarning:
             pendingStopsCount > 0 ? `Còn ${pendingStopsCount} điểm dừng chưa hoàn thành` : null,
         },
