@@ -21,6 +21,8 @@ import { PickupTask } from '../entities/pickup-task.entity';
 import { CodPayout } from '../entities/cod-payout.entity';
 import { CodPayoutItem } from '../entities/cod-payout-item.entity';
 import { ShopDebtLedger } from '../entities/shop-debt-ledger.entity';
+import { HubTransfer } from '../entities/hub-transfer.entity';
+import { HubTransferItem } from '../entities/hub-transfer-item.entity';
 
 export const AppDataSource = new DataSource({
   type: 'mysql',
@@ -50,6 +52,8 @@ export const AppDataSource = new DataSource({
     CodPayout,
     CodPayoutItem,
     ShopDebtLedger,
+    HubTransfer,
+    HubTransferItem,
   ],
   migrations: [path.join(__dirname, 'migrations', '*{.ts,.js}')],
   synchronize: false,

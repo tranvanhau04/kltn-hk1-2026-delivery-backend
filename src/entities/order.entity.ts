@@ -23,6 +23,8 @@ export enum OrderStatus {
   PICKING_UP = 'PICKING_UP',
   PICKED_UP = 'PICKED_UP',
   AT_HUB = 'AT_HUB',
+  READY_FOR_TRANSFER = 'READY_FOR_TRANSFER',
+  IN_TRANSFER = 'IN_TRANSFER',
   RETURNING = 'RETURNING',
   RETURNED = 'RETURNED',
 }
@@ -81,6 +83,8 @@ export interface OrderPricingSnapshot {
   nearestDeliveryHubId?: string;
   pickupHubStraightKm?: number;
   deliveryHubStraightKm?: number;
+  routeScope?: string;
+  requiresTransfer?: boolean;
 }
 
 export { ServiceType };
@@ -128,6 +132,17 @@ export class Order {
   @ManyToOne(() => Depot, { nullable: true, onDelete: 'SET NULL' })
   @JoinColumn({ name: 'pickup_depot_id' })
   pickupDepot?: Depot | null;
+
+  /**
+   * Physical current Hub where the parcel is presently located (supports Middle-Mile Linehaul).
+   */
+  @Index('idx_orders_current_depot')
+  @Column({ name: 'current_depot_id', type: 'varchar', length: 36, nullable: true })
+  currentDepotId: string | null;
+
+  @ManyToOne(() => Depot, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({ name: 'current_depot_id' })
+  currentDepot?: Depot | null;
 
   @Column({ name: 'pickup_driver_id', type: 'varchar', length: 36, nullable: true })
   pickupDriverId: string | null;

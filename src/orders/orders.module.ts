@@ -9,6 +9,7 @@ import { Stop } from '../entities/stop.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
 import { PickupTask } from '../entities/pickup-task.entity';
 import { CodPayoutItem } from '../entities/cod-payout-item.entity';
+import { HubTransferItem } from '../entities/hub-transfer-item.entity';
 import { GeocodingService } from '../geocoding/geocoding.service';
 import { TrackingModule } from '../tracking/tracking.module';
 
@@ -22,6 +23,7 @@ import { TrackingModule } from '../tracking/tracking.module';
       ProofOfDelivery,
       PickupTask,
       CodPayoutItem,
+      HubTransferItem,
     ]),
     TrackingModule,
   ],

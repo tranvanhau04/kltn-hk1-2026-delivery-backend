@@ -9,6 +9,7 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { UserRole } from '../entities/user.entity';
@@ -50,6 +51,7 @@ export class PickupsController {
    * Read-only VRP calculation for first-mile pickup auto-dispatch (does NOT mutate DB).
    */
   @Post('auto-assign/preview')
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   autoAssignPreview(@Body() dto: AutoAssignPreviewDto) {
     return this.pickupsService.autoAssignPreview(dto);
@@ -60,6 +62,7 @@ export class PickupsController {
    * Atomically persists confirmed auto-dispatch assignments into pickup_tasks & orders.
    */
   @Post('auto-assign/commit')
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @HttpCode(HttpStatus.CREATED)
   autoAssignCommit(@Body() dto: AutoAssignCommitDto, @CurrentUser() user: JwtPayload) {
     return this.pickupsService.autoAssignCommit(dto, user);

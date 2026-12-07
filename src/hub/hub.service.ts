@@ -14,6 +14,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { Order, OrderStatus, PickupMethod } from '../entities/order.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { PickupTask, PickupTaskStatus } from '../entities/pickup-task.entity';
+import { HubTransferItem } from '../entities/hub-transfer-item.entity';
 import { Depot } from '../entities/depot.entity';
 import { Zone } from '../entities/zone.entity';
 import { User } from '../entities/user.entity';
@@ -123,15 +124,18 @@ export class HubService {
     }
     dropOffQb.orderBy('order.createdAt', 'ASC');
 
-    // 3. AT_HUB orders waiting to be sorted into VRP pool (NEW)
+    // 3. AT_HUB orders waiting to be sorted into VRP pool (NEW) or Middle-Mile transfer (READY_FOR_TRANSFER)
     const sortingQb = this.orderRepo
       .createQueryBuilder('order')
       .leftJoinAndSelect('order.pickupDepot', 'pickupDepot')
+      .leftJoinAndSelect('order.currentDepot', 'currentDepot')
       .leftJoinAndSelect('order.depot', 'depot')
       .where('order.status = :status', { status: OrderStatus.AT_HUB });
 
     if (hubId) {
-      sortingQb.andWhere('order.pickupDepotId = :hubId', { hubId });
+      sortingQb.andWhere('COALESCE(order.current_depot_id, order.pickup_depot_id) = :hubId', {
+        hubId,
+      });
     }
     if (trimmedSearch) {
       const pattern = `%${trimmedSearch}%`;
@@ -247,8 +251,17 @@ export class HubService {
         pickupDepot: o.pickupDepot
           ? { id: o.pickupDepot.id, name: o.pickupDepot.name, regionId: o.pickupDepot.regionId }
           : null,
+        currentDepotId: o.currentDepotId ?? o.pickupDepotId ?? null,
+        currentDepot: o.currentDepot
+          ? { id: o.currentDepot.id, name: o.currentDepot.name, regionId: o.currentDepot.regionId }
+          : o.pickupDepot
+            ? { id: o.pickupDepot.id, name: o.pickupDepot.name, regionId: o.pickupDepot.regionId }
+            : null,
+        deliveryDepot: o.depot
+          ? { id: o.depot.id, name: o.depot.name, regionId: o.depot.regionId }
+          : null,
         suggestedDeliveryDepotId:
-          o.pricingSnapshot?.nearestDeliveryHubId || o.depotId || o.pickupDepotId,
+          o.depotId || o.pricingSnapshot?.nearestDeliveryHubId || o.pickupDepotId,
         depotId: o.depotId,
         zoneId: o.zoneId,
         hubArrivedAt: o.hubArrivedAt,
@@ -306,6 +319,8 @@ export class HubService {
       actionHint = 'READY_FOR_SORT';
       message = 'Đơn hàng đã nhập kho Hub và sẵn sàng phân loại đưa vào VRP.';
     } else if (
+      order.status === OrderStatus.READY_FOR_TRANSFER ||
+      order.status === OrderStatus.IN_TRANSFER ||
       order.status === OrderStatus.NEW ||
       order.status === OrderStatus.ASSIGNED ||
       order.status === OrderStatus.IN_TRANSIT ||
@@ -411,6 +426,8 @@ export class HubService {
 
       if (
         order.status === OrderStatus.AT_HUB ||
+        order.status === OrderStatus.READY_FOR_TRANSFER ||
+        order.status === OrderStatus.IN_TRANSFER ||
         order.status === OrderStatus.NEW ||
         order.status === OrderStatus.ASSIGNED ||
         order.status === OrderStatus.IN_TRANSIT ||
@@ -470,7 +487,8 @@ export class HubService {
       }
 
       order.status = OrderStatus.AT_HUB;
-      order.pickupDepotId = hub.id;
+      order.pickupDepotId = order.pickupDepotId ?? hub.id;
+      order.currentDepotId = hub.id;
       order.hubArrivedAt = now;
       order.updatedAt = now;
       await queryRunner.manager.save(order);
@@ -499,6 +517,7 @@ export class HubService {
           code: order.code,
           status: order.status,
           pickupDepotId: order.pickupDepotId,
+          currentDepotId: order.currentDepotId,
           hubName: hub.name,
           hubArrivedAt: order.hubArrivedAt,
         },
@@ -545,6 +564,15 @@ export class HubService {
         );
       }
 
+      const activeTransfer = await queryRunner.manager.findOne(HubTransferItem, {
+        where: { activeOrderId: order.id },
+      });
+      if (activeTransfer) {
+        throw new ConflictException(
+          `Đơn hàng ${order.code} đang nằm trong chuyến trung chuyển liên kho hoạt động, không thể phân loại.`,
+        );
+      }
+
       // Ensure order has valid coordinates & weight for VRP optimization before entering NEW pool
       if (order.latitude !== undefined || order.longitude !== undefined) {
         const lat = Number(order.latitude);
@@ -579,18 +607,18 @@ export class HubService {
         throw new NotFoundException(`Không tìm thấy Hub giao hàng với id=${dto.deliveryDepotId}`);
       }
 
-      // Intra-Region Multi-Hub check (Q4)
-      let pickupDepot: Depot | null = null;
-      if (order.pickupDepotId) {
-        pickupDepot = await queryRunner.manager.findOne(Depot, {
-          where: { id: order.pickupDepotId },
+      // Determine physical current Hub (defaults to pickupDepotId or deliveryDepotId if legacy)
+      const physicalHubId = order.currentDepotId || order.pickupDepotId || deliveryDepot.id;
+      let currentHub: Depot | null = null;
+      if (physicalHubId === deliveryDepot.id) {
+        currentHub = deliveryDepot;
+      } else {
+        currentHub = await queryRunner.manager.findOne(Depot, {
+          where: { id: physicalHubId },
         });
-        if (pickupDepot && pickupDepot.regionId !== deliveryDepot.regionId) {
-          throw new BadRequestException(
-            `Không thể phân loại liên vùng! Hub giao hàng "${deliveryDepot.name}" không thuộc cùng khu vực với Hub lấy hàng "${pickupDepot.name}"`,
-          );
-        }
       }
+
+      const requiresTransfer = physicalHubId !== deliveryDepot.id;
 
       let resolvedZone: Zone | null = null;
       if (dto.zoneId && dto.zoneId.trim()) {
@@ -606,7 +634,7 @@ export class HubService {
         order.latitude !== null &&
         order.longitude !== null
       ) {
-        // Auto-detect Zone from GeoJSON polygon containment so order matches VRP zone filters
+        // Auto-detect Zone from GeoJSON polygon containment (returns null outside HCMC polygons without error)
         const lat = Number(order.latitude);
         const lng = Number(order.longitude);
         const allZones =
@@ -620,23 +648,23 @@ export class HubService {
 
       const now = new Date();
       order.depotId = deliveryDepot.id;
+      order.currentDepotId = physicalHubId;
       order.zoneId = resolvedZone ? resolvedZone.id : null;
-      order.status = OrderStatus.NEW;
+      order.status = requiresTransfer ? OrderStatus.READY_FOR_TRANSFER : OrderStatus.NEW;
       order.dispatcherId = user.sub;
       order.updatedAt = now;
       await queryRunner.manager.save(order);
 
-      const baseNote =
-        pickupDepot && pickupDepot.id !== deliveryDepot.id
-          ? `Đã phân loại trung chuyển nội vùng từ ${pickupDepot.name} sang ${deliveryDepot.name}${resolvedZone ? ` (Zone: ${resolvedZone.name})` : ''} — sẵn sàng tối ưu VRP`
-          : `Đã phân loại tại ${deliveryDepot.name}${resolvedZone ? ` (Zone: ${resolvedZone.name})` : ''} — sẵn sàng tối ưu tuyến giao hàng (VRP)`;
+      const baseNote = requiresTransfer
+        ? `Đã phân loại tại ${currentHub?.name ?? physicalHubId}, chờ trung chuyển đến ${deliveryDepot.name}`
+        : `Đã phân loại tại ${deliveryDepot.name}${resolvedZone ? ` (Zone: ${resolvedZone.name})` : ''} — sẵn sàng tối ưu tuyến giao hàng (VRP)`;
       const noteText = dto.note?.trim() ? `${baseNote}. Ghi chú: ${dto.note.trim()}` : baseNote;
 
       await queryRunner.manager.save(
         queryRunner.manager.create(OrderStatusHistory, {
           id: uuidv4(),
           orderId: order.id,
-          status: OrderStatus.NEW,
+          status: order.status,
           note: noteText,
           createdAt: now,
         }),
@@ -647,11 +675,14 @@ export class HubService {
 
       return {
         success: true,
+        requiresTransfer,
         order: {
           id: order.id,
           code: order.code,
           status: order.status,
           pickupDepotId: order.pickupDepotId,
+          currentDepotId: order.currentDepotId,
+          currentHubName: currentHub?.name ?? deliveryDepot.name,
           depotId: order.depotId,
           deliveryHubName: deliveryDepot.name,
           zoneId: order.zoneId,

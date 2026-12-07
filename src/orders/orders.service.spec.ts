@@ -247,4 +247,62 @@ describe('OrdersService — driverCollectAmount consistency (Unit)', () => {
       OrderStatus.RETURNED,
     ]);
   });
+
+  it('blocks completeReturn with 409 Conflict when inter-province order has not returned to pickupDepotId', async () => {
+    const order = Object.assign(new Order(), {
+      id: 'ord-inter-ret',
+      code: 'ORD-INTER-RET',
+      customerId: 'shop-hcm',
+      status: OrderStatus.RETURNING,
+      pickupDepotId: 'hub-hcm',
+      depotId: 'hub-hn',
+      currentDepotId: 'hub-hn',
+    });
+
+    const manager = {
+      findOne: jest.fn((entity: unknown) => {
+        if (entity === Order) return Promise.resolve(order);
+        if (entity === Depot) return Promise.resolve({ id: 'hub-hcm', name: 'Hub 01 - Gò Vấp' });
+        return Promise.resolve(null);
+      }),
+      save: jest.fn(),
+    };
+    const dataSource = {
+      transaction: jest.fn((cb: (m: typeof manager) => Promise<unknown>) => cb(manager)),
+    } as unknown as DataSource;
+
+    const guardedService = new OrdersService(
+      orderRepo as unknown as Repository<Order>,
+      {} as Repository<Depot>,
+      {} as Repository<OrderStatusHistory>,
+      {} as Repository<Stop>,
+      {} as Repository<ProofOfDelivery>,
+      {} as GeocodingService,
+      dataSource,
+      {} as S3Service,
+    );
+
+    const dispatcher = { sub: 'disp-1', email: 'd@test.vn', role: UserRole.DISPATCHER };
+    await expect(
+      guardedService.completeReturn('ord-inter-ret', { note: 'Thử hoàn sớm' }, dispatcher),
+    ).rejects.toThrow(/chưa trung chuyển về kho nguồn Hub 01 - Gò Vấp/i);
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it('blocks update, updateStatus, and assignDriver with 409 Conflict when order is READY_FOR_TRANSFER or IN_TRANSFER', async () => {
+    for (const lockedStatus of [OrderStatus.READY_FOR_TRANSFER, OrderStatus.IN_TRANSFER]) {
+      stubFindById({ status: lockedStatus });
+      await expect(service.update('ord-1', { codAmount: 50000 })).rejects.toThrow(
+        ConflictException,
+      );
+
+      stubFindById({ status: lockedStatus });
+      await expect(service.updateStatus('ord-1', OrderStatus.CANCELLED)).rejects.toThrow(
+        ConflictException,
+      );
+
+      stubFindById({ status: lockedStatus });
+      await expect(service.assignDriver('ord-1', 'driver-1')).rejects.toThrow(ConflictException);
+    }
+  });
 });

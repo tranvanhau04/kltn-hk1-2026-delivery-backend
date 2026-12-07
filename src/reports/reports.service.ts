@@ -1282,6 +1282,8 @@ export class ReportsService {
       PICKING_UP: 'Đang lấy hàng',
       PICKED_UP: 'Đã lấy hàng',
       AT_HUB: 'Đã nhập Hub',
+      READY_FOR_TRANSFER: 'Chờ trung chuyển',
+      IN_TRANSFER: 'Đang trung chuyển',
       NEW: 'Sẵn sàng giao',
       ASSIGNED: 'Đã phân công',
       IN_TRANSIT: 'Đang giao hàng',

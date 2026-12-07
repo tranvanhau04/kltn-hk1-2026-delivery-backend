@@ -32,6 +32,16 @@ describe('PricingService (Phase 2.1)', () => {
       capacity: 1000,
       contactPhone: '02838000999',
     } as Depot,
+    {
+      id: 'hub-hn',
+      regionId: 'region-north',
+      name: 'Hub Hà Nội - Cầu Giấy',
+      address: 'Cầu Giấy, Hà Nội',
+      latitude: 21.0368,
+      longitude: 105.7826,
+      capacity: 2000,
+      contactPhone: '02438000106',
+    } as Depot,
   ];
 
   const intraCityStandardRule: PricingRule = {
@@ -194,18 +204,43 @@ describe('PricingService (Phase 2.1)', () => {
     ).rejects.toThrow(BadRequestException);
   });
 
-  it('rejects coordinates outside 50 km Hub coverage radius (OUT_OF_SERVICE_AREA)', async () => {
-    await expect(
-      service.estimate({
-        pickupLatitude: 10.8222,
-        pickupLongitude: 106.6875,
-        deliveryLatitude: 21.0285, // Hanoi (> 1,100 km away)
-        deliveryLongitude: 105.8542,
-        weightKg: 1,
-      }),
-    ).rejects.toThrow(BadRequestException);
+  it('computes nationwide INTER_REGION HCMC -> Hanoi pricing via Haversine without calling OSRM', async () => {
+    const interRegionStandardRule: PricingRule = {
+      ...intraCityStandardRule,
+      id: 'rule-std-inter-region',
+      code: 'STD_INTER_REGION',
+      name: 'Tiêu chuẩn Liên miền (Bắc - Trung - Nam)',
+      serviceType: ServiceType.STANDARD,
+      zoneScope: PricingZoneScope.INTER_REGION,
+      baseWeightKg: 2,
+      baseDistanceKm: 500,
+      baseFee: 42000,
+      extraPerKgFee: 8000,
+      extraPerKmFee: 30,
+      maxDistanceKm: 5000,
+    };
+    mockRuleQb.getOne.mockResolvedValue(interRegionStandardRule);
+
+    const res = await service.estimate({
+      pickupLatitude: 10.8222,
+      pickupLongitude: 106.6875,
+      deliveryLatitude: 21.0285, // Hanoi (~1,140 km straight line)
+      deliveryLongitude: 105.8542,
+      weightKg: 3, // 1 extra kg * 8,000 = 8,000
+      serviceType: ServiceType.STANDARD,
+    });
 
     expect(mockOsrmStrategy.fetchRouteDistanceWithStatus).not.toHaveBeenCalled();
+    expect(res.zoneScope).toBe(PricingZoneScope.INTER_REGION);
+    expect(res.routeScope).toBe('INTER_REGION');
+    expect(res.requiresTransfer).toBe(true);
+    expect(res.distanceSource).toBe('HAVERSINE_NATIONWIDE');
+    expect(res.isFallbackDistance).toBe(false);
+    expect(res.nearestPickupHubId).toBe('hub-gv');
+    expect(res.nearestDeliveryHubId).toBe('hub-hn');
+    expect(res.pickupDepot?.id).toBe('hub-gv');
+    expect(res.deliveryDepot?.id).toBe('hub-hn');
+    expect(res.deliveryFee).toBeGreaterThan(50000);
   });
 
   it('rejects OSRM NoRoute with 422 UNROUTABLE_COORDINATES without silent fallback', async () => {
@@ -249,24 +284,38 @@ describe('PricingService (Phase 2.1)', () => {
     expect(res.pricingSnapshot.fallbackReason).toBe('OSRM_TIMEOUT');
   });
 
-  it('rejects road distance exceeding rule.maxDistanceKm (50 km limit)', async () => {
+  it('switches to INTRA_REGION pricing when road distance within same region exceeds 50 km', async () => {
+    const intraRegionExpressRule: PricingRule = {
+      ...interZoneExpressRule,
+      id: 'rule-exp-intra-region',
+      code: 'EXP_INTRA_REGION',
+      name: 'Hỏa tốc Nội miền',
+      zoneScope: PricingZoneScope.INTRA_REGION,
+      baseDistanceKm: 100,
+      baseFee: 45000,
+      extraPerKgFee: 9000,
+      extraPerKmFee: 80,
+      maxDistanceKm: 5000,
+    };
     mockOsrmStrategy.fetchRouteDistanceWithStatus.mockResolvedValue({
       status: 'OK',
       distanceKm: 54.5,
       durationMin: 90,
     });
-    mockRuleQb.getOne.mockResolvedValue(interZoneExpressRule);
+    mockRuleQb.getOne.mockResolvedValue(intraRegionExpressRule);
 
-    await expect(
-      service.estimate({
-        pickupLatitude: 10.8222,
-        pickupLongitude: 106.6875,
-        deliveryLatitude: 10.7721,
-        deliveryLongitude: 106.6983,
-        weightKg: 1,
-        serviceType: ServiceType.EXPRESS,
-      }),
-    ).rejects.toThrow(BadRequestException);
+    const res = await service.estimate({
+      pickupLatitude: 10.8222,
+      pickupLongitude: 106.6875,
+      deliveryLatitude: 10.7721,
+      deliveryLongitude: 106.6983,
+      weightKg: 1,
+      serviceType: ServiceType.EXPRESS,
+    });
+
+    expect(res.zoneScope).toBe(PricingZoneScope.INTRA_REGION);
+    expect(res.ruleCode).toBe('EXP_INTRA_REGION');
+    expect(res.deliveryFee).toBe(45000);
   });
 
   it('rejects geocoding fallback (isGeocoded: false) with 422 GEOCODING_FAILED', async () => {

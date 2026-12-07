@@ -21,9 +21,9 @@ async function bootstrap() {
   // Scalability: Horizontal WebSocket scaling via Redis adapter
   app.useWebSocketAdapter(new RedisIoAdapter(app));
 
-  // Increase payload size limit to 50MB for bulk VRP dispatching
-  app.use(json({ limit: '50mb' }));
-  app.use(urlencoded({ extended: true, limit: '50mb' }));
+  // Bound request payload size to 2MB to prevent memory exhaustion / DoS while supporting VRP polylines
+  app.use(json({ limit: '2mb' }));
+  app.use(urlencoded({ extended: true, limit: '2mb' }));
 
   // Ensure upload directory exists
   const uploadDir = path.join(process.cwd(), 'uploads', 'pod');

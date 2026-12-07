@@ -9,11 +9,21 @@ import { OsrmDistanceStrategy } from '../vrp/strategies/osrm-distance.strategy';
 import { haversineKm } from '../vrp/strategies/haversine-fallback.strategy';
 import { EstimatePricingDto } from './dto/estimate-pricing.dto';
 
-const SERVICE_COVERAGE_RADIUS_KM = 50;
+const LOCAL_OSRM_THRESHOLD_KM = 50;
 const INTRA_CITY_DISTANCE_THRESHOLD_KM = 15;
 const HAVERSINE_TORTUOSITY_FACTOR = 1.35;
+const NATIONWIDE_HAVERSINE_FACTOR = 1.25;
 
-export type DistanceSource = 'OSRM_DRIVING' | 'HAVERSINE_FALLBACK_1_35X';
+export type DistanceSource = 'OSRM_DRIVING' | 'HAVERSINE_FALLBACK_1_35X' | 'HAVERSINE_NATIONWIDE';
+
+export type RouteScope = 'INTRA_HUB' | 'INTRA_REGION' | 'INTER_REGION';
+
+export interface PricingDepotBrief {
+  id: string;
+  name: string;
+  regionId: string;
+  address: string;
+}
 
 export interface PricingEstimateResult {
   ruleId: string;
@@ -21,6 +31,8 @@ export interface PricingEstimateResult {
   ruleName: string;
   serviceType: ServiceType;
   zoneScope: PricingZoneScope;
+  routeScope: RouteScope;
+  requiresTransfer: boolean;
   feePayer: FeePayer;
   weightKg: number;
   declaredValue: number;
@@ -33,6 +45,9 @@ export interface PricingEstimateResult {
   maxAllowedKm: number;
   nearestPickupHubId: string;
   nearestDeliveryHubId: string;
+  pickupDepot: PricingDepotBrief;
+  deliveryDepot: PricingDepotBrief;
+  currentDepot: PricingDepotBrief | null;
   pickupHubStraightKm: number;
   deliveryHubStraightKm: number;
   baseFee: number;
@@ -173,14 +188,19 @@ export class PricingService {
   }
 
   /**
-   * Public active rate table for the /pricing web page (only active intra-region rules).
+   * Public active rate table for the /pricing web page (all active local & nationwide rules).
    */
   async listActivePublicRules(atTime: Date = new Date()) {
     const rules = await this.pricingRuleRepo
       .createQueryBuilder('rule')
       .where('rule.is_active = :isActive', { isActive: true })
       .andWhere('rule.zone_scope IN (:...scopes)', {
-        scopes: [PricingZoneScope.INTRA_CITY, PricingZoneScope.INTER_ZONE],
+        scopes: [
+          PricingZoneScope.INTRA_CITY,
+          PricingZoneScope.INTER_ZONE,
+          PricingZoneScope.INTRA_REGION,
+          PricingZoneScope.INTER_REGION,
+        ],
       })
       .andWhere('rule.effective_from <= :atTime', { atTime })
       .andWhere('(rule.effective_to IS NULL OR rule.effective_to >= :atTime)', { atTime })
@@ -250,32 +270,29 @@ export class PricingService {
       });
     }
 
-    // Step 1: Intra-Region Hub coverage validation (<= 50 km straight-line to nearest Hub & same region)
+    // Step 1: Nationwide Hub-and-Spoke auto-routing (NO 50 km coverage block)
     const nearestPickup = this.findNearestHub(pickup, depots);
     const nearestDelivery = this.findNearestHub(delivery, depots);
+    const sameHub = nearestPickup.hub.id === nearestDelivery.hub.id;
+    const sameRegion = nearestPickup.hub.regionId === nearestDelivery.hub.regionId;
+    const requiresTransfer = !sameHub;
+    const routeScope: RouteScope = !sameRegion
+      ? 'INTER_REGION'
+      : sameHub
+        ? 'INTRA_HUB'
+        : 'INTRA_REGION';
 
-    if (
-      nearestPickup.straightKm > SERVICE_COVERAGE_RADIUS_KM ||
-      nearestDelivery.straightKm > SERVICE_COVERAGE_RADIUS_KM ||
-      nearestPickup.hub.regionId !== nearestDelivery.hub.regionId
-    ) {
-      throw new BadRequestException({
-        code: 'OUT_OF_SERVICE_AREA',
-        message:
-          'SmartExpress hiện chỉ phục vụ giao nhận nội vùng trong bán kính tối đa 50 km quanh hệ thống Hub cùng khu vực.',
-        details: {
-          pickupHubStraightKm: nearestPickup.straightKm,
-          deliveryHubStraightKm: nearestDelivery.straightKm,
-          sameRegion: nearestPickup.hub.regionId === nearestDelivery.hub.regionId,
-          maxRadiusKm: SERVICE_COVERAGE_RADIUS_KM,
-        },
-      });
-    }
-
-    // Step 2: Road distance calculation (OSRM primary + explicit documented fallback only on unavailability)
+    // Step 2: Distance calculation
+    // - NEVER invoke road OSRM for cross-region or long-distance (> 50 km) nationwide routes (avoids OSRM timeout).
+    // - Keep OSRM road distance (+ documented 1.35x fallback) for local intra-region routes <= 50 km.
     const straightLineKm = this.round2(
       haversineKm(pickup.lat, pickup.lng, delivery.lat, delivery.lng),
     );
+    const isLongDistanceOrInterRegion =
+      !sameRegion ||
+      straightLineKm > LOCAL_OSRM_THRESHOLD_KM ||
+      nearestPickup.straightKm > LOCAL_OSRM_THRESHOLD_KM ||
+      nearestDelivery.straightKm > LOCAL_OSRM_THRESHOLD_KM;
 
     let distanceKm: number;
     let distanceSource: DistanceSource;
@@ -284,7 +301,12 @@ export class PricingService {
 
     if (straightLineKm === 0) {
       distanceKm = 0;
-      distanceSource = 'OSRM_DRIVING';
+      distanceSource = isLongDistanceOrInterRegion ? 'HAVERSINE_NATIONWIDE' : 'OSRM_DRIVING';
+    } else if (isLongDistanceOrInterRegion) {
+      distanceKm = this.round2(straightLineKm * NATIONWIDE_HAVERSINE_FACTOR);
+      distanceSource = 'HAVERSINE_NATIONWIDE';
+      isFallbackDistance = false;
+      fallbackReason = null;
     } else {
       const osrmResult = await this.osrmDistanceStrategy.fetchRouteDistanceWithStatus(
         pickup,
@@ -309,25 +331,20 @@ export class PricingService {
       }
     }
 
-    // Step 3: Classify intra-region zone scope & query effective PricingRule from DB
-    const zoneScope: PricingZoneScope =
-      distanceKm <= INTRA_CITY_DISTANCE_THRESHOLD_KM &&
-      nearestPickup.hub.id === nearestDelivery.hub.id
-        ? PricingZoneScope.INTRA_CITY
-        : PricingZoneScope.INTER_ZONE;
+    // Step 3: Classify nationwide zone scope & query effective PricingRule from DB
+    let zoneScope: PricingZoneScope;
+    if (!sameRegion) {
+      zoneScope = PricingZoneScope.INTER_REGION;
+    } else if (isLongDistanceOrInterRegion || distanceKm > LOCAL_OSRM_THRESHOLD_KM) {
+      zoneScope = PricingZoneScope.INTRA_REGION;
+    } else if (sameHub && distanceKm <= INTRA_CITY_DISTANCE_THRESHOLD_KM) {
+      zoneScope = PricingZoneScope.INTRA_CITY;
+    } else {
+      zoneScope = PricingZoneScope.INTER_ZONE;
+    }
 
     const rule = await this.findEffectiveRule(serviceType, zoneScope, atTime);
-
-    // Step 4: Enforce rule.maxDistanceKm (50 km cap)
     const maxAllowedKm = Number(rule.maxDistanceKm);
-    if (distanceKm > maxAllowedKm) {
-      throw new BadRequestException({
-        code: 'DISTANCE_EXCEEDS_50KM_LIMIT',
-        message: `Khoảng cách tuyến (${distanceKm} km) vượt quá giới hạn tối đa ${maxAllowedKm} km trong phạm vi nội vùng.`,
-        distanceKm,
-        maxAllowedKm,
-      });
-    }
 
     // Step 5: Compute fees strictly from PricingRule (rounded to 1,000 VND)
     const baseWeightKg = Number(rule.baseWeightKg);
@@ -353,12 +370,27 @@ export class PricingService {
     const estimatedReturnFee = this.roundToThousand(deliveryFee * returnFeeRate);
     const driverCollectAmount = feePayer === FeePayer.RECEIVER ? codAmount + totalFee : codAmount;
 
+    const pickupDepotBrief: PricingDepotBrief = {
+      id: nearestPickup.hub.id,
+      name: nearestPickup.hub.name,
+      regionId: nearestPickup.hub.regionId,
+      address: nearestPickup.hub.address,
+    };
+    const deliveryDepotBrief: PricingDepotBrief = {
+      id: nearestDelivery.hub.id,
+      name: nearestDelivery.hub.name,
+      regionId: nearestDelivery.hub.regionId,
+      address: nearestDelivery.hub.address,
+    };
+
     // Step 6: Build immutable pricing snapshot stored on orders
     const pricingSnapshot: OrderPricingSnapshot = {
       ruleId: rule.id,
       ruleCode: rule.code,
       serviceType,
       zoneScope,
+      routeScope,
+      requiresTransfer,
       distanceKm,
       straightLineKm,
       distanceSource,
@@ -383,6 +415,8 @@ export class PricingService {
       ruleName: rule.name,
       serviceType,
       zoneScope,
+      routeScope,
+      requiresTransfer,
       feePayer,
       weightKg,
       declaredValue,
@@ -395,6 +429,9 @@ export class PricingService {
       maxAllowedKm,
       nearestPickupHubId: nearestPickup.hub.id,
       nearestDeliveryHubId: nearestDelivery.hub.id,
+      pickupDepot: pickupDepotBrief,
+      deliveryDepot: deliveryDepotBrief,
+      currentDepot: null,
       pickupHubStraightKm: nearestPickup.straightKm,
       deliveryHubStraightKm: nearestDelivery.straightKm,
       baseFee,

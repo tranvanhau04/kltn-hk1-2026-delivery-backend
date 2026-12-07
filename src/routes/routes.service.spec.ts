@@ -300,7 +300,7 @@ describe('RoutesService', () => {
       expect(mockQueryRunner.release).toHaveBeenCalledTimes(1);
     });
 
-    it('should call manager.insert for route, stops, and order history', async () => {
+    it('should call manager.insert in bulk for route, stops, and order history', async () => {
       mockOrderRepo.find.mockResolvedValue([makeMockOrder('order-1'), makeMockOrder('order-2')]);
       mockDepotRepo.findOne.mockResolvedValue(makeMockDepot());
       mockDriverRepo.findOne.mockResolvedValue(makeMockDriver());
@@ -308,8 +308,36 @@ describe('RoutesService', () => {
 
       await service.confirmRoutes(validDto, 'dispatcher-1');
 
-      // insert calls: 1 route + 2 stops + 2 audit histories = 5
-      expect(mockQueryRunner.manager.insert).toHaveBeenCalledTimes(5);
+      // Bulk insert calls: 1 route + 1 bulk stops array (2 items) + 1 bulk audit histories array (2 items) = 3
+      expect(mockQueryRunner.manager.insert).toHaveBeenCalledTimes(3);
+      const insertCalls = mockQueryRunner.manager.insert.mock.calls as Array<[unknown, unknown[]]>;
+      expect(insertCalls[1][1]).toHaveLength(2);
+      expect(insertCalls[2][1]).toHaveLength(2);
+    });
+
+    it('should acquire pessimistic_write lock on Orders ASC and reject BUSY driver under lock with 409 Conflict', async () => {
+      mockDepotRepo.findOne.mockResolvedValue(makeMockDepot());
+      mockDriverRepo.findOne.mockResolvedValue(makeMockDriver());
+      mockOrderRepo.find.mockResolvedValue([makeMockOrder('order-1'), makeMockOrder('order-2')]);
+
+      const mockDriverQb = {
+        setLock: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        getMany: jest.fn(),
+      };
+      // First createQueryBuilder call is HubTransferItem (returns []), second is Driver (returns BUSY driver)
+      mockDriverQb.getMany
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ ...makeMockDriver('driver-1'), currentShiftStatus: 'BUSY' }]);
+
+      (mockQueryRunner.manager as unknown as { createQueryBuilder: jest.Mock }).createQueryBuilder =
+        jest.fn().mockReturnValue(mockDriverQb);
+
+      await expect(service.confirmRoutes(validDto, 'dispatcher-1')).rejects.toThrow(
+        ConflictException,
+      );
+      expect(mockQueryRunner.rollbackTransaction).toHaveBeenCalledTimes(1);
     });
 
     it('should call manager.update for orders and driver shift status', async () => {

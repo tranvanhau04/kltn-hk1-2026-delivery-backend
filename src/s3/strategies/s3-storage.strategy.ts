@@ -40,6 +40,7 @@ export class S3StorageStrategy implements IStorageStrategy {
 
     const clientConfig: S3ClientConfig = {
       region: this.region,
+      maxAttempts: 2,
     };
 
     const accessKeyId = process.env.S3_ACCESS_KEY_ID?.trim();
@@ -96,7 +97,9 @@ export class S3StorageStrategy implements IStorageStrategy {
       ContentType: `image/${safeExt === 'jpg' ? 'jpeg' : safeExt}`,
     });
 
-    const response = await this.s3Client.send(command);
+    const response = await this.s3Client.send(command, {
+      abortSignal: AbortSignal.timeout(5000),
+    });
     const requestId = response.$metadata?.requestId;
 
     this.logger.log(
@@ -131,6 +134,7 @@ export class S3StorageStrategy implements IStorageStrategy {
           Bucket: this.bucketName,
           Key: key,
         }),
+        { abortSignal: AbortSignal.timeout(4000) },
       );
       return true;
     } catch {
@@ -146,7 +150,9 @@ export class S3StorageStrategy implements IStorageStrategy {
           Key: key,
         });
 
-        const response = await this.s3Client.send(command);
+        const response = await this.s3Client.send(command, {
+          abortSignal: AbortSignal.timeout(5000),
+        });
         const requestId = response.$metadata?.requestId;
         this.logger.log(
           `[S3_CLEANUP_SUCCESS] Đã xóa thành công object S3: ${key}${requestId ? ` [ReqID: ${requestId}]` : ''}`,

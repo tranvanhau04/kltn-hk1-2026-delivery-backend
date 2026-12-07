@@ -12,7 +12,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { RoutesService } from './routes.service';
-import type { ConfirmRoutesDto, QueryRoutesDto } from './routes.service';
+import { ConfirmRoutesDto, QueryRoutesDto } from './dto/confirm-routes.dto';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { UserRole } from '../entities/user.entity';

@@ -126,44 +126,62 @@ describe('HubService (Unit)', () => {
     ).rejects.toThrow(BadRequestException);
   });
 
-  it('sortReady transitions AT_HUB -> NEW when deliveryDepot is in the same region', async () => {
+  it('sortReady transitions AT_HUB -> NEW when physical Hub equals deliveryDepot', async () => {
     const order = {
       id: 'ord-1',
       code: 'SE-100',
       status: OrderStatus.AT_HUB,
       pickupDepotId: 'hub-1',
-      depotId: null,
+      currentDepotId: 'hub-1',
+      depotId: 'hub-1',
       zoneId: null,
     };
-    const deliveryDepot = { id: 'hub-2', name: 'Hub Bình Thạnh', regionId: 'reg-hcm' };
-    const pickupDepot = { id: 'hub-1', name: 'Hub Gò Vấp', regionId: 'reg-hcm' };
+    const deliveryDepot = { id: 'hub-1', name: 'Hub Gò Vấp', regionId: 'reg-hcm' };
 
     queryRunner.manager.findOne
       .mockResolvedValueOnce(order)
-      .mockResolvedValueOnce(deliveryDepot)
-      .mockResolvedValueOnce(pickupDepot);
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(deliveryDepot);
 
-    const res = await service.sortReady({ orderId: 'ord-1', deliveryDepotId: 'hub-2' }, dispatcher);
+    const res = await service.sortReady({ orderId: 'ord-1', deliveryDepotId: 'hub-1' }, dispatcher);
 
     expect(res.success).toBe(true);
+    expect(res.requiresTransfer).toBe(false);
     expect(order.status).toBe(OrderStatus.NEW);
-    expect(order.depotId).toBe('hub-2');
+    expect(order.depotId).toBe('hub-1');
+    expect(order.currentDepotId).toBe('hub-1');
     expect(queryRunner.commitTransaction).toHaveBeenCalledTimes(1);
   });
 
-  it('sortReady rejects cross-region transfer (Intra-Region Q4 rule)', async () => {
-    queryRunner.manager.findOne
-      .mockResolvedValueOnce({
-        id: 'ord-1',
-        code: 'SE-100',
-        status: OrderStatus.AT_HUB,
-        pickupDepotId: 'hub-hcm',
-      })
-      .mockResolvedValueOnce({ id: 'hub-hn', name: 'Hub Hà Nội', regionId: 'reg-hn' })
-      .mockResolvedValueOnce({ id: 'hub-hcm', name: 'Hub Gò Vấp', regionId: 'reg-hcm' });
+  it('sortReady transitions AT_HUB -> READY_FOR_TRANSFER when deliveryDepot differs from physical Hub (including cross-region)', async () => {
+    const order = {
+      id: 'ord-2',
+      code: 'SE-200',
+      status: OrderStatus.AT_HUB,
+      pickupDepotId: 'hub-hcm',
+      currentDepotId: 'hub-hcm',
+      depotId: 'hub-hn',
+      zoneId: null,
+    };
+    const deliveryDepot = { id: 'hub-hn', name: 'Hub Hà Nội', regionId: 'reg-north' };
+    const currentHub = { id: 'hub-hcm', name: 'Hub Gò Vấp', regionId: 'reg-south' };
 
-    await expect(
-      service.sortReady({ orderId: 'ord-1', deliveryDepotId: 'hub-hn' }, dispatcher),
-    ).rejects.toThrow(BadRequestException);
+    queryRunner.manager.findOne
+      .mockResolvedValueOnce(order)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(deliveryDepot)
+      .mockResolvedValueOnce(currentHub);
+
+    const res = await service.sortReady(
+      { orderId: 'ord-2', deliveryDepotId: 'hub-hn' },
+      dispatcher,
+    );
+
+    expect(res.success).toBe(true);
+    expect(res.requiresTransfer).toBe(true);
+    expect(order.status).toBe(OrderStatus.READY_FOR_TRANSFER);
+    expect(order.depotId).toBe('hub-hn');
+    expect(order.currentDepotId).toBe('hub-hcm');
+    expect(queryRunner.commitTransaction).toHaveBeenCalledTimes(1);
   });
 });
