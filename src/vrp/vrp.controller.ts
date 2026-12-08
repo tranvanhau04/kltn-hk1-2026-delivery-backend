@@ -117,8 +117,12 @@ export class VrpController {
           : {},
     );
 
-    // Filter drivers by active shift status and zone assignment
+    // Filter drivers by hub ownership, active shift status, and zone assignment
     const eligibleDrivers = driversRaw.filter((d) => {
+      if (d.depotId && d.depotId !== depot.id) {
+        return false;
+      }
+
       const isActive =
         ACTIVE_SHIFT_STATUSES.includes(d.currentShiftStatus) ||
         (d.currentShiftStatus !== 'OFFLINE' && d.currentShiftStatus !== 'BUSY');

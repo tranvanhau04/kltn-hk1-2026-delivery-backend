@@ -998,9 +998,7 @@ export class OrdersService {
     }
     const rows = xlsx.utils.sheet_to_json<ImportRow>(worksheet);
 
-    const depot = await this.depotRepo.findOne({ where: {} });
-    const fallbackLat = depot ? Number(depot.latitude) : DEFAULT_DEPOT_LAT;
-    const fallbackLng = depot ? Number(depot.longitude) : DEFAULT_DEPOT_LNG;
+    const allDepots = typeof this.depotRepo.find === 'function' ? await this.depotRepo.find() : [];
 
     const validRows: { order: Order; history: OrderStatusHistory }[] = [];
     let failedCount = 0;
@@ -1048,17 +1046,45 @@ export class OrdersService {
         let lng = Number(row.longitude);
 
         if (!lat || !lng || lat === 0 || lng === 0) {
-          const geo = await this.geocodingService.geocodeAddress(
-            order.deliveryAddress,
-            fallbackLat,
-            fallbackLng,
-          );
+          const geo = await this.geocodingService.geocodeAddress(order.deliveryAddress, 0, 0);
+          if (!geo.isGeocoded) {
+            throw new Error(
+              `Dòng ${rowIndex}: Không thể xác định tọa độ cho địa chỉ "${order.deliveryAddress}"`,
+            );
+          }
           lat = geo.latitude;
           lng = geo.longitude;
         }
 
         order.latitude = lat;
         order.longitude = lng;
+
+        // Auto-assign nearest Hub across all nationwide depots so Excel orders enter VRP immediately
+        if (allDepots.length > 0) {
+          let bestDepot = allDepots[0];
+          let bestDist = haversineKm(
+            lat,
+            lng,
+            Number(bestDepot.latitude),
+            Number(bestDepot.longitude),
+          );
+          for (let dIdx = 1; dIdx < allDepots.length; dIdx++) {
+            const candidate = allDepots[dIdx];
+            const dist = haversineKm(
+              lat,
+              lng,
+              Number(candidate.latitude),
+              Number(candidate.longitude),
+            );
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestDepot = candidate;
+            }
+          }
+          order.depotId = bestDepot.id;
+          order.pickupDepotId = bestDepot.id;
+          order.currentDepotId = bestDepot.id;
+        }
 
         const history = new OrderStatusHistory();
         history.id = crypto.randomUUID();
