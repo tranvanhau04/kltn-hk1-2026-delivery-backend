@@ -25,8 +25,8 @@ import {
   endOfWeek,
   startOfMonth,
   endOfMonth,
-  startOfQuarter,
-  endOfQuarter,
+  startOfYear,
+  endOfYear,
 } from 'date-fns';
 import {
   computeFullReconciledAllocation,
@@ -74,25 +74,13 @@ export class ReportsService {
     return `${d}/${m}`;
   }
 
-  private buildMonthlyBuckets(
-    start: Date,
-    end: Date,
-  ): Array<{ year: number; month: number; key: string; label: string }> {
-    const buckets: Array<{ year: number; month: number; key: string; label: string }> = [];
-    const cursor = new Date(start.getFullYear(), start.getMonth(), 1);
-    const endMonth = new Date(end.getFullYear(), end.getMonth(), 1);
-    const spansMultipleYears = start.getFullYear() !== end.getFullYear();
-
-    while (cursor <= endMonth) {
-      const year = cursor.getFullYear();
-      const month = cursor.getMonth() + 1;
-      const key = `${year}-${String(month).padStart(2, '0')}`;
-      const label = spansMultipleYears ? `Tháng ${month}/${year}` : `Tháng ${month}`;
-      buckets.push({ year, month, key, label });
-      cursor.setMonth(cursor.getMonth() + 1);
-    }
-
-    return buckets;
+  private buildQuarterBuckets(): Array<{ quarter: number; label: string }> {
+    return [
+      { quarter: 1, label: 'Quý 1' },
+      { quarter: 2, label: 'Quý 2' },
+      { quarter: 3, label: 'Quý 3' },
+      { quarter: 4, label: 'Quý 4' },
+    ];
   }
 
   private getDateRange(
@@ -108,8 +96,9 @@ export class ReportsService {
       start = startOfDay(new Date(startDate));
       end = endOfDay(new Date(endDate));
     } else if (period === 'quarter') {
-      start = startOfQuarter(now);
-      end = endOfQuarter(now);
+      // Full current year grouped into Quý 1, Quý 2, Quý 3, Quý 4
+      start = startOfYear(now);
+      end = endOfYear(now);
     } else if (period === 'month') {
       start = startOfMonth(now);
       end = endOfMonth(now);
@@ -294,11 +283,11 @@ export class ReportsService {
 
     // 2. Order Trends adapted to selected period:
     //    - week (7d): T2..CN (weekday buckets)
-    //    - <= 31 days (30d): daily buckets (dd/MM)
-    //    - > 31 days (90d): weekly buckets (dd/MM–dd/MM)
+    //    - month (30d): every day of current month (dd/MM) — identical to Revenue chart
+    //    - quarter (90d): Quý 1, Quý 2, Quý 3, Quý 4 of current year
     const spanDays = Math.max(
       1,
-      Math.round((end.getTime() - start.getTime()) / (24 * 60 * 60 * 1000)) + 1,
+      Math.floor((end.getTime() - start.getTime()) / (24 * 60 * 60 * 1000)) + 1,
     );
     let weeklyOrderTrends: Array<{ label: string; count: number }>;
 
@@ -328,47 +317,54 @@ export class ReportsService {
         label,
         count: trendsMap.get(index) ?? 0,
       }));
-    } else {
-      const dailyRows = await this.orderRepo
+    } else if (period === 'month' || (period !== 'quarter' && spanDays <= 31)) {
+      const periodOrders = await this.orderRepo
         .createQueryBuilder('o')
-        .select(["DATE_FORMAT(o.created_at, '%Y-%m-%d') AS dateKey", 'COUNT(o.id) AS count'])
+        .select(['o.id', 'o.createdAt'])
         .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
-        .groupBy("DATE_FORMAT(o.created_at, '%Y-%m-%d')")
-        .getRawMany<{ dateKey: string; count: string | number }>();
+        .getMany();
 
       const dailyCountMap = new Map<string, number>();
-      for (const row of dailyRows) {
-        if (row.dateKey) {
-          dailyCountMap.set(String(row.dateKey), Number(row.count) || 0);
-        }
+      for (const o of periodOrders) {
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const key = this.formatDateKey(d);
+        dailyCountMap.set(key, (dailyCountMap.get(key) ?? 0) + 1);
       }
 
-      if (period !== 'quarter' && spanDays <= 31) {
-        weeklyOrderTrends = [];
-        const cursor = startOfDay(new Date(start));
-        const endBound = endOfDay(new Date(end));
-        while (cursor <= endBound) {
-          const key = this.formatDateKey(cursor);
-          weeklyOrderTrends.push({
-            label: this.formatDayMonth(cursor),
-            count: dailyCountMap.get(key) ?? 0,
-          });
-          cursor.setDate(cursor.getDate() + 1);
-        }
-      } else {
-        const monthBuckets = this.buildMonthlyBuckets(start, end);
-        const monthCountMap = new Map<string, number>();
-
-        for (const [dateKey, cnt] of dailyCountMap.entries()) {
-          const monthKey = dateKey.slice(0, 7); // YYYY-MM
-          monthCountMap.set(monthKey, (monthCountMap.get(monthKey) ?? 0) + cnt);
-        }
-
-        weeklyOrderTrends = monthBuckets.map((b) => ({
-          label: b.label,
-          count: monthCountMap.get(b.key) ?? 0,
-        }));
+      weeklyOrderTrends = [];
+      const cursor = startOfDay(new Date(start));
+      const endBound = endOfDay(new Date(end));
+      while (cursor <= endBound) {
+        const key = this.formatDateKey(cursor);
+        weeklyOrderTrends.push({
+          label: this.formatDayMonth(cursor),
+          count: dailyCountMap.get(key) ?? 0,
+        });
+        cursor.setDate(cursor.getDate() + 1);
       }
+    } else {
+      const periodOrders = await this.orderRepo
+        .createQueryBuilder('o')
+        .select(['o.id', 'o.createdAt'])
+        .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
+        .getMany();
+
+      const quarterCountMap = new Map<number, number>([
+        [1, 0],
+        [2, 0],
+        [3, 0],
+        [4, 0],
+      ]);
+      for (const o of periodOrders) {
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const q = Math.floor(d.getMonth() / 3) + 1;
+        quarterCountMap.set(q, (quarterCountMap.get(q) ?? 0) + 1);
+      }
+
+      weeklyOrderTrends = this.buildQuarterBuckets().map((b) => ({
+        label: b.label,
+        count: quarterCountMap.get(b.quarter) ?? 0,
+      }));
     }
 
     // 3. Shift Reconciliation Overview - Joined with users for real driver name
@@ -1468,13 +1464,13 @@ export class ReportsService {
         ? startOfWeek(now, { weekStartsOn: 1 })
         : normalizedDays <= 31
           ? startOfMonth(now)
-          : startOfQuarter(now);
+          : startOfYear(now);
     const end =
       normalizedDays <= 7
         ? endOfWeek(now, { weekStartsOn: 1 })
         : normalizedDays <= 31
           ? endOfMonth(now)
-          : endOfQuarter(now);
+          : endOfYear(now);
 
     // ── 1. Revenue Report ──────────────────────────────────────────────
     const deliveredOrders = await this.orderRepo
@@ -1560,18 +1556,18 @@ export class ReportsService {
         }
       });
     } else {
-      // Current calendar quarter: 3 months of the quarter (e.g. Tháng 10, Tháng 11, Tháng 12)
-      const monthBuckets = this.buildMonthlyBuckets(start, end);
-      const bucketByMonthKey = new Map<string, RevenueBucket>();
-      chartData = monthBuckets.map((m) => {
+      // Current year grouped into 4 quarters: Quý 1, Quý 2, Quý 3, Quý 4
+      const quarterBuckets = this.buildQuarterBuckets();
+      const bucketByQuarter = new Map<number, RevenueBucket>();
+      chartData = quarterBuckets.map((qb) => {
         const bucket: RevenueBucket = {
-          label: m.label,
+          label: qb.label,
           grossRevenue: 0,
           platformRevenue: 0,
           driverPayout: 0,
           deliveredOrders: 0,
         };
-        bucketByMonthKey.set(m.key, bucket);
+        bucketByQuarter.set(qb.quarter, bucket);
         return bucket;
       });
 
@@ -1584,8 +1580,8 @@ export class ReportsService {
         totalDriverPayout += driverIncome;
 
         const d = o.createdAt ? new Date(o.createdAt) : new Date();
-        const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-        const bucket = bucketByMonthKey.get(monthKey);
+        const q = Math.floor(d.getMonth() / 3) + 1;
+        const bucket = bucketByQuarter.get(q);
         if (bucket) {
           bucket.grossRevenue += grossFee;
           bucket.platformRevenue += platformRevenue;
