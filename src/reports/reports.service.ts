@@ -18,7 +18,16 @@ import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { S3Service } from '../s3/s3.service';
 import { ReportExporterFactory } from './exporters/report-exporter.factory';
 import * as ExcelJS from 'exceljs';
-import { startOfDay, endOfDay, startOfWeek, endOfWeek, startOfMonth, endOfMonth } from 'date-fns';
+import {
+  startOfDay,
+  endOfDay,
+  startOfWeek,
+  endOfWeek,
+  startOfMonth,
+  endOfMonth,
+  startOfQuarter,
+  endOfQuarter,
+} from 'date-fns';
 import {
   computeFullReconciledAllocation,
   getExpectedDriverCollectAmount,
@@ -65,33 +74,32 @@ export class ReportsService {
     return `${d}/${m}`;
   }
 
-  private buildWeeklyBuckets(
+  private buildMonthlyBuckets(
     start: Date,
     end: Date,
-  ): Array<{ startMs: number; endMs: number; label: string }> {
-    const buckets: Array<{ startMs: number; endMs: number; label: string }> = [];
-    const cursor = startOfDay(new Date(start));
-    const endBound = endOfDay(new Date(end));
+  ): Array<{ year: number; month: number; key: string; label: string }> {
+    const buckets: Array<{ year: number; month: number; key: string; label: string }> = [];
+    const cursor = new Date(start.getFullYear(), start.getMonth(), 1);
+    const endMonth = new Date(end.getFullYear(), end.getMonth(), 1);
+    const spansMultipleYears = start.getFullYear() !== end.getFullYear();
 
-    while (cursor <= endBound) {
-      const bucketStart = startOfDay(new Date(cursor));
-      const bucketEnd = endOfDay(new Date(cursor));
-      bucketEnd.setDate(bucketEnd.getDate() + 6);
-      const clampedEnd = bucketEnd > endBound ? endBound : bucketEnd;
-
-      buckets.push({
-        startMs: bucketStart.getTime(),
-        endMs: clampedEnd.getTime(),
-        label: `${this.formatDayMonth(bucketStart)}–${this.formatDayMonth(clampedEnd)}`,
-      });
-
-      cursor.setDate(cursor.getDate() + 7);
+    while (cursor <= endMonth) {
+      const year = cursor.getFullYear();
+      const month = cursor.getMonth() + 1;
+      const key = `${year}-${String(month).padStart(2, '0')}`;
+      const label = spansMultipleYears ? `Tháng ${month}/${year}` : `Tháng ${month}`;
+      buckets.push({ year, month, key, label });
+      cursor.setMonth(cursor.getMonth() + 1);
     }
 
     return buckets;
   }
 
-  private getDateRange(period: 'week' | 'month' | 'custom', startDate?: string, endDate?: string) {
+  private getDateRange(
+    period: 'week' | 'month' | 'quarter' | 'custom',
+    startDate?: string,
+    endDate?: string,
+  ) {
     const now = new Date();
     let start: Date;
     let end: Date;
@@ -99,12 +107,15 @@ export class ReportsService {
     if (period === 'custom' && startDate && endDate) {
       start = startOfDay(new Date(startDate));
       end = endOfDay(new Date(endDate));
+    } else if (period === 'quarter') {
+      start = startOfQuarter(now);
+      end = endOfQuarter(now);
     } else if (period === 'month') {
       start = startOfMonth(now);
       end = endOfMonth(now);
     } else {
-      // week
-      start = startOfWeek(now, { weekStartsOn: 1 }); // Monday
+      // week (Mon..Sun of current week)
+      start = startOfWeek(now, { weekStartsOn: 1 });
       end = endOfWeek(now, { weekStartsOn: 1 });
     }
     return { start, end };
@@ -231,7 +242,11 @@ export class ReportsService {
     };
   }
 
-  async getKpis(period: 'week' | 'month' | 'custom', startDate?: string, endDate?: string) {
+  async getKpis(
+    period: 'week' | 'month' | 'quarter' | 'custom',
+    startDate?: string,
+    endDate?: string,
+  ) {
     const { start, end } = this.getDateRange(period, startDate, endDate);
     const lastMileStatuses = [
       OrderStatus.DELIVERED,
@@ -328,7 +343,7 @@ export class ReportsService {
         }
       }
 
-      if (spanDays <= 31) {
+      if (period !== 'quarter' && spanDays <= 31) {
         weeklyOrderTrends = [];
         const cursor = startOfDay(new Date(start));
         const endBound = endOfDay(new Date(end));
@@ -341,22 +356,17 @@ export class ReportsService {
           cursor.setDate(cursor.getDate() + 1);
         }
       } else {
-        const weekBuckets = this.buildWeeklyBuckets(start, end);
-        const bucketCounts = weekBuckets.map(() => 0);
+        const monthBuckets = this.buildMonthlyBuckets(start, end);
+        const monthCountMap = new Map<string, number>();
 
         for (const [dateKey, cnt] of dailyCountMap.entries()) {
-          const [y, m, d] = dateKey.split('-').map(Number);
-          if (!y || !m || !d) continue;
-          const ts = new Date(y, m - 1, d, 12, 0, 0).getTime();
-          const idx = weekBuckets.findIndex((b) => ts >= b.startMs && ts <= b.endMs);
-          if (idx >= 0) {
-            bucketCounts[idx] += cnt;
-          }
+          const monthKey = dateKey.slice(0, 7); // YYYY-MM
+          monthCountMap.set(monthKey, (monthCountMap.get(monthKey) ?? 0) + cnt);
         }
 
-        weeklyOrderTrends = weekBuckets.map((b, idx) => ({
+        weeklyOrderTrends = monthBuckets.map((b) => ({
           label: b.label,
-          count: bucketCounts[idx],
+          count: monthCountMap.get(b.key) ?? 0,
         }));
       }
     }
@@ -1452,9 +1462,19 @@ export class ReportsService {
 
   async getAnalytics(days: number) {
     const normalizedDays = Math.max(1, Number(days) || 7);
-    const end = endOfDay(new Date());
-    const start = startOfDay(new Date());
-    start.setDate(start.getDate() - (normalizedDays - 1));
+    const now = new Date();
+    const start =
+      normalizedDays <= 7
+        ? startOfWeek(now, { weekStartsOn: 1 })
+        : normalizedDays <= 31
+          ? startOfMonth(now)
+          : startOfQuarter(now);
+    const end =
+      normalizedDays <= 7
+        ? endOfWeek(now, { weekStartsOn: 1 })
+        : normalizedDays <= 31
+          ? endOfMonth(now)
+          : endOfQuarter(now);
 
     // ── 1. Revenue Report ──────────────────────────────────────────────
     const deliveredOrders = await this.orderRepo
@@ -1504,6 +1524,7 @@ export class ReportsService {
         chartData[weekdayIdx].deliveredOrders += 1;
       });
     } else if (normalizedDays <= 31) {
+      // Current calendar month: day 01..endOfMonth
       chartData = [];
       const bucketByKey = new Map<string, RevenueBucket>();
       const cursor = startOfDay(new Date(start));
@@ -1539,14 +1560,20 @@ export class ReportsService {
         }
       });
     } else {
-      const weekWindows = this.buildWeeklyBuckets(start, end);
-      chartData = weekWindows.map((w) => ({
-        label: w.label,
-        grossRevenue: 0,
-        platformRevenue: 0,
-        driverPayout: 0,
-        deliveredOrders: 0,
-      }));
+      // Current calendar quarter: 3 months of the quarter (e.g. Tháng 10, Tháng 11, Tháng 12)
+      const monthBuckets = this.buildMonthlyBuckets(start, end);
+      const bucketByMonthKey = new Map<string, RevenueBucket>();
+      chartData = monthBuckets.map((m) => {
+        const bucket: RevenueBucket = {
+          label: m.label,
+          grossRevenue: 0,
+          platformRevenue: 0,
+          driverPayout: 0,
+          deliveredOrders: 0,
+        };
+        bucketByMonthKey.set(m.key, bucket);
+        return bucket;
+      });
 
       deliveredOrders.forEach((o) => {
         const grossFee = this.computeGrossFee(o);
@@ -1557,13 +1584,13 @@ export class ReportsService {
         totalDriverPayout += driverIncome;
 
         const d = o.createdAt ? new Date(o.createdAt) : new Date();
-        const ts = d.getTime();
-        const idx = weekWindows.findIndex((w) => ts >= w.startMs && ts <= w.endMs);
-        if (idx >= 0) {
-          chartData[idx].grossRevenue += grossFee;
-          chartData[idx].platformRevenue += platformRevenue;
-          chartData[idx].driverPayout += driverIncome;
-          chartData[idx].deliveredOrders += 1;
+        const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        const bucket = bucketByMonthKey.get(monthKey);
+        if (bucket) {
+          bucket.grossRevenue += grossFee;
+          bucket.platformRevenue += platformRevenue;
+          bucket.driverPayout += driverIncome;
+          bucket.deliveredOrders += 1;
         }
       });
     }

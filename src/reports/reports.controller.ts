@@ -46,7 +46,7 @@ export class ReportsController {
   @Get('kpis')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
   async getKpis(
-    @Query('period') period?: 'week' | 'month' | 'custom',
+    @Query('period') period?: 'week' | 'month' | 'quarter' | 'custom',
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
   ) {
@@ -56,7 +56,7 @@ export class ReportsController {
   @Get()
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
   async getReports(
-    @Query('period') period?: 'week' | 'month' | 'custom',
+    @Query('period') period?: 'week' | 'month' | 'quarter' | 'custom',
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
   ) {
