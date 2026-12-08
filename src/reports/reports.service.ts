@@ -74,6 +74,59 @@ export class ReportsService {
     return `${d}/${m}`;
   }
 
+  private parseLocalDate(raw: string): Date {
+    const trimmed = raw.trim();
+    const ymdMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+    if (ymdMatch) {
+      return new Date(Number(ymdMatch[1]), Number(ymdMatch[2]) - 1, Number(ymdMatch[3]));
+    }
+    return new Date(trimmed);
+  }
+
+  private toLocalDayStart(raw: string): Date {
+    const d = this.parseLocalDate(raw);
+    d.setHours(0, 0, 0, 0);
+    return d;
+  }
+
+  private toLocalDayEnd(raw: string): Date {
+    const d = this.parseLocalDate(raw);
+    d.setHours(23, 59, 59, 999);
+    return d;
+  }
+
+  private resolveCustomDateBounds(startDate: string, endDate: string): { start: Date; end: Date } {
+    const parsedStart = this.parseLocalDate(startDate);
+    const parsedEnd = this.parseLocalDate(endDate);
+    if (isNaN(parsedStart.getTime()) || isNaN(parsedEnd.getTime())) {
+      throw new BadRequestException('Khoảng thời gian chọn không hợp lệ (định dạng YYYY-MM-DD)');
+    }
+    const start = startOfDay(parsedStart);
+    const end = endOfDay(parsedEnd);
+    if (start > end) {
+      throw new BadRequestException('Ngày bắt đầu không được lớn hơn ngày kết thúc');
+    }
+    return { start, end };
+  }
+
+  private buildMonthlyBuckets(start: Date, end: Date): Array<{ key: string; label: string }> {
+    const buckets: Array<{ key: string; label: string }> = [];
+    const cursor = new Date(start.getFullYear(), start.getMonth(), 1);
+    const endMonth = new Date(end.getFullYear(), end.getMonth(), 1);
+    const spansMultipleYears = start.getFullYear() !== end.getFullYear();
+
+    while (cursor <= endMonth) {
+      const year = cursor.getFullYear();
+      const month = cursor.getMonth() + 1;
+      const key = `${year}-${String(month).padStart(2, '0')}`;
+      const label = spansMultipleYears ? `Tháng ${month}/${year}` : `Tháng ${month}`;
+      buckets.push({ key, label });
+      cursor.setMonth(cursor.getMonth() + 1);
+    }
+
+    return buckets;
+  }
+
   private buildQuarterBuckets(): Array<{ quarter: number; label: string }> {
     return [
       { quarter: 1, label: 'Quý 1' },
@@ -93,8 +146,7 @@ export class ReportsService {
     let end: Date;
 
     if (period === 'custom' && startDate && endDate) {
-      start = startOfDay(new Date(startDate));
-      end = endOfDay(new Date(endDate));
+      return this.resolveCustomDateBounds(startDate, endDate);
     } else if (period === 'quarter') {
       // Full current year grouped into Quý 1, Quý 2, Quý 3, Quý 4
       start = startOfYear(now);
@@ -342,6 +394,25 @@ export class ReportsService {
         });
         cursor.setDate(cursor.getDate() + 1);
       }
+    } else if (period === 'custom') {
+      // Custom range > 31 days: group by calendar month (Tháng M or Tháng M/YYYY)
+      const periodOrders = await this.orderRepo
+        .createQueryBuilder('o')
+        .select(['o.id', 'o.createdAt'])
+        .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
+        .getMany();
+
+      const monthCountMap = new Map<string, number>();
+      for (const o of periodOrders) {
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        monthCountMap.set(key, (monthCountMap.get(key) ?? 0) + 1);
+      }
+
+      weeklyOrderTrends = this.buildMonthlyBuckets(start, end).map((b) => ({
+        label: b.label,
+        count: monthCountMap.get(b.key) ?? 0,
+      }));
     } else {
       const periodOrders = await this.orderRepo
         .createQueryBuilder('o')
@@ -1169,14 +1240,12 @@ export class ReportsService {
 
     if (startDate) {
       shiftQuery = shiftQuery.andWhere('shift.start_time >= :startDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        startDate: startOfDay(new Date(startDate)),
+        startDate: this.toLocalDayStart(startDate),
       });
     }
     if (endDate) {
       shiftQuery = shiftQuery.andWhere('shift.start_time <= :endDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        endDate: endOfDay(new Date(endDate)),
+        endDate: this.toLocalDayEnd(endDate),
       });
     }
     if (driverId) {
@@ -1260,14 +1329,12 @@ export class ReportsService {
 
     if (startDate) {
       orderQuery = orderQuery.andWhere('order.updated_at >= :startDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        startDate: startOfDay(new Date(startDate)),
+        startDate: this.toLocalDayStart(startDate),
       });
     }
     if (endDate) {
       orderQuery = orderQuery.andWhere('order.updated_at <= :endDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        endDate: endOfDay(new Date(endDate)),
+        endDate: this.toLocalDayEnd(endDate),
       });
     }
 
@@ -1358,14 +1425,12 @@ export class ReportsService {
 
     if (startDate) {
       qb.andWhere('order.created_at >= :startDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        startDate: startOfDay(new Date(startDate)),
+        startDate: this.toLocalDayStart(startDate),
       });
     }
     if (endDate) {
       qb.andWhere('order.created_at <= :endDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        endDate: endOfDay(new Date(endDate)),
+        endDate: this.toLocalDayEnd(endDate),
       });
     }
     if (status && status !== 'ALL') {
@@ -1456,21 +1521,31 @@ export class ReportsService {
     return { platformRevenue, driverIncome };
   }
 
-  async getAnalytics(days: number) {
+  async getAnalytics(days: number, startDate?: string, endDate?: string) {
     const normalizedDays = Math.max(1, Number(days) || 7);
+    const isCustomRange = Boolean(startDate && endDate);
     const now = new Date();
-    const start =
-      normalizedDays <= 7
-        ? startOfWeek(now, { weekStartsOn: 1 })
-        : normalizedDays <= 31
-          ? startOfMonth(now)
-          : startOfYear(now);
-    const end =
-      normalizedDays <= 7
-        ? endOfWeek(now, { weekStartsOn: 1 })
-        : normalizedDays <= 31
-          ? endOfMonth(now)
-          : endOfYear(now);
+    const { start, end } = isCustomRange
+      ? this.resolveCustomDateBounds(startDate!, endDate!)
+      : {
+          start:
+            normalizedDays <= 7
+              ? startOfWeek(now, { weekStartsOn: 1 })
+              : normalizedDays <= 31
+                ? startOfMonth(now)
+                : startOfYear(now),
+          end:
+            normalizedDays <= 7
+              ? endOfWeek(now, { weekStartsOn: 1 })
+              : normalizedDays <= 31
+                ? endOfMonth(now)
+                : endOfYear(now),
+        };
+
+    const customSpanDays = Math.max(
+      1,
+      Math.floor((end.getTime() - start.getTime()) / (24 * 60 * 60 * 1000)) + 1,
+    );
 
     // ── 1. Revenue Report ──────────────────────────────────────────────
     const deliveredOrders = await this.orderRepo
@@ -1493,7 +1568,7 @@ export class ReportsService {
 
     let chartData: RevenueBucket[];
 
-    if (normalizedDays <= 7) {
+    if (!isCustomRange && normalizedDays <= 7) {
       const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
       chartData = dayLabels.map((label) => ({
         label,
@@ -1519,8 +1594,11 @@ export class ReportsService {
         chartData[weekdayIdx].driverPayout += driverIncome;
         chartData[weekdayIdx].deliveredOrders += 1;
       });
-    } else if (normalizedDays <= 31) {
-      // Current calendar month: day 01..endOfMonth
+    } else if (
+      (!isCustomRange && normalizedDays <= 31) ||
+      (isCustomRange && customSpanDays <= 31)
+    ) {
+      // Current calendar month or custom range <= 31 days: daily buckets (dd/MM)
       chartData = [];
       const bucketByKey = new Map<string, RevenueBucket>();
       const cursor = startOfDay(new Date(start));
@@ -1548,6 +1626,40 @@ export class ReportsService {
 
         const d = o.createdAt ? new Date(o.createdAt) : new Date();
         const bucket = bucketByKey.get(this.formatDateKey(d));
+        if (bucket) {
+          bucket.grossRevenue += grossFee;
+          bucket.platformRevenue += platformRevenue;
+          bucket.driverPayout += driverIncome;
+          bucket.deliveredOrders += 1;
+        }
+      });
+    } else if (isCustomRange) {
+      // Custom range > 31 days: monthly buckets (Tháng M or Tháng M/YYYY)
+      const monthBuckets = this.buildMonthlyBuckets(start, end);
+      const bucketByMonthKey = new Map<string, RevenueBucket>();
+      chartData = monthBuckets.map((m) => {
+        const bucket: RevenueBucket = {
+          label: m.label,
+          grossRevenue: 0,
+          platformRevenue: 0,
+          driverPayout: 0,
+          deliveredOrders: 0,
+        };
+        bucketByMonthKey.set(m.key, bucket);
+        return bucket;
+      });
+
+      deliveredOrders.forEach((o) => {
+        const grossFee = this.computeGrossFee(o);
+        const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+
+        totalGrossRevenue += grossFee;
+        totalPlatformRevenue += platformRevenue;
+        totalDriverPayout += driverIncome;
+
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        const bucket = bucketByMonthKey.get(monthKey);
         if (bucket) {
           bucket.grossRevenue += grossFee;
           bucket.platformRevenue += platformRevenue;
@@ -1713,8 +1825,13 @@ export class ReportsService {
 
   // ─── Analytics Excel Export ──────────────────────────────────────────
 
-  async generateAnalyticsExcelExport(days: number, type: string): Promise<ExcelJS.Workbook> {
-    const data = await this.getAnalytics(days);
+  async generateAnalyticsExcelExport(
+    days: number,
+    type: string,
+    startDate?: string,
+    endDate?: string,
+  ): Promise<ExcelJS.Workbook> {
+    const data = await this.getAnalytics(days, startDate, endDate);
 
     const workbook = new ExcelJS.Workbook();
     workbook.creator = 'SmartExpress System';
