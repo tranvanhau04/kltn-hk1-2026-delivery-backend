@@ -18,7 +18,16 @@ import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { S3Service } from '../s3/s3.service';
 import { ReportExporterFactory } from './exporters/report-exporter.factory';
 import * as ExcelJS from 'exceljs';
-import { startOfDay, endOfDay, startOfWeek, endOfWeek, startOfMonth, endOfMonth } from 'date-fns';
+import {
+  startOfDay,
+  endOfDay,
+  startOfWeek,
+  endOfWeek,
+  startOfMonth,
+  endOfMonth,
+  startOfYear,
+  endOfYear,
+} from 'date-fns';
 import {
   computeFullReconciledAllocation,
   getExpectedDriverCollectAmount,
@@ -52,20 +61,102 @@ export class ReportsService {
     }
   }
 
-  private getDateRange(period: 'week' | 'month' | 'custom', startDate?: string, endDate?: string) {
+  private formatDateKey(date: Date): string {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  private formatDayMonth(date: Date): string {
+    const d = String(date.getDate()).padStart(2, '0');
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    return `${d}/${m}`;
+  }
+
+  private parseLocalDate(raw: string): Date {
+    const trimmed = raw.trim();
+    const ymdMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+    if (ymdMatch) {
+      return new Date(Number(ymdMatch[1]), Number(ymdMatch[2]) - 1, Number(ymdMatch[3]));
+    }
+    return new Date(trimmed);
+  }
+
+  private toLocalDayStart(raw: string): Date {
+    const d = this.parseLocalDate(raw);
+    d.setHours(0, 0, 0, 0);
+    return d;
+  }
+
+  private toLocalDayEnd(raw: string): Date {
+    const d = this.parseLocalDate(raw);
+    d.setHours(23, 59, 59, 999);
+    return d;
+  }
+
+  private resolveCustomDateBounds(startDate: string, endDate: string): { start: Date; end: Date } {
+    const parsedStart = this.parseLocalDate(startDate);
+    const parsedEnd = this.parseLocalDate(endDate);
+    if (isNaN(parsedStart.getTime()) || isNaN(parsedEnd.getTime())) {
+      throw new BadRequestException('Khoảng thời gian chọn không hợp lệ (định dạng YYYY-MM-DD)');
+    }
+    const start = startOfDay(parsedStart);
+    const end = endOfDay(parsedEnd);
+    if (start > end) {
+      throw new BadRequestException('Ngày bắt đầu không được lớn hơn ngày kết thúc');
+    }
+    return { start, end };
+  }
+
+  private buildMonthlyBuckets(start: Date, end: Date): Array<{ key: string; label: string }> {
+    const buckets: Array<{ key: string; label: string }> = [];
+    const cursor = new Date(start.getFullYear(), start.getMonth(), 1);
+    const endMonth = new Date(end.getFullYear(), end.getMonth(), 1);
+    const spansMultipleYears = start.getFullYear() !== end.getFullYear();
+
+    while (cursor <= endMonth) {
+      const year = cursor.getFullYear();
+      const month = cursor.getMonth() + 1;
+      const key = `${year}-${String(month).padStart(2, '0')}`;
+      const label = spansMultipleYears ? `Tháng ${month}/${year}` : `Tháng ${month}`;
+      buckets.push({ key, label });
+      cursor.setMonth(cursor.getMonth() + 1);
+    }
+
+    return buckets;
+  }
+
+  private buildQuarterBuckets(): Array<{ quarter: number; label: string }> {
+    return [
+      { quarter: 1, label: 'Quý 1' },
+      { quarter: 2, label: 'Quý 2' },
+      { quarter: 3, label: 'Quý 3' },
+      { quarter: 4, label: 'Quý 4' },
+    ];
+  }
+
+  private getDateRange(
+    period: 'week' | 'month' | 'quarter' | 'custom',
+    startDate?: string,
+    endDate?: string,
+  ) {
     const now = new Date();
     let start: Date;
     let end: Date;
 
     if (period === 'custom' && startDate && endDate) {
-      start = startOfDay(new Date(startDate));
-      end = endOfDay(new Date(endDate));
+      return this.resolveCustomDateBounds(startDate, endDate);
+    } else if (period === 'quarter') {
+      // Full current year grouped into Quý 1, Quý 2, Quý 3, Quý 4
+      start = startOfYear(now);
+      end = endOfYear(now);
     } else if (period === 'month') {
       start = startOfMonth(now);
       end = endOfMonth(now);
     } else {
-      // week
-      start = startOfWeek(now, { weekStartsOn: 1 }); // Monday
+      // week (Mon..Sun of current week)
+      start = startOfWeek(now, { weekStartsOn: 1 });
       end = endOfWeek(now, { weekStartsOn: 1 });
     }
     return { start, end };
@@ -192,7 +283,11 @@ export class ReportsService {
     };
   }
 
-  async getKpis(period: 'week' | 'month' | 'custom', startDate?: string, endDate?: string) {
+  async getKpis(
+    period: 'week' | 'month' | 'quarter' | 'custom',
+    startDate?: string,
+    endDate?: string,
+  ) {
     const { start, end } = this.getDateRange(period, startDate, endDate);
     const lastMileStatuses = [
       OrderStatus.DELIVERED,
@@ -238,32 +333,110 @@ export class ReportsService {
       rateDenominator > 0 ? Number(((successOrders / rateDenominator) * 100).toFixed(1)) : 0;
     const totalCodCollected = Number(kpiRow?.totalCodCollected || 0);
 
-    // 2. Weekly Order Trends using Native SQL Aggregation
-    // WEEKDAY in MySQL: 0 = Mon, 1 = Tue, 2 = Wed, 3 = Thu, 4 = Fri, 5 = Sat, 6 = Sun
-    const trendRows = await this.orderRepo
-      .createQueryBuilder('o')
-      .select(['WEEKDAY(o.created_at) AS weekday', 'COUNT(o.id) AS count'])
-      .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
-      .groupBy('WEEKDAY(o.created_at)')
-      .getRawMany<{ weekday: string | number; count: string | number }>();
+    // 2. Order Trends adapted to selected period:
+    //    - week (7d): T2..CN (weekday buckets)
+    //    - month (30d): every day of current month (dd/MM) — identical to Revenue chart
+    //    - quarter (90d): Quý 1, Quý 2, Quý 3, Quý 4 of current year
+    const spanDays = Math.max(
+      1,
+      Math.floor((end.getTime() - start.getTime()) / (24 * 60 * 60 * 1000)) + 1,
+    );
+    let weeklyOrderTrends: Array<{ label: string; count: number }>;
 
-    const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
-    const trendsMap = new Map<number, number>();
-    for (let i = 0; i < 7; i++) {
-      trendsMap.set(i, 0);
-    }
+    if (period === 'week') {
+      // WEEKDAY in MySQL: 0 = Mon, 1 = Tue, 2 = Wed, 3 = Thu, 4 = Fri, 5 = Sat, 6 = Sun
+      const trendRows = await this.orderRepo
+        .createQueryBuilder('o')
+        .select(['WEEKDAY(o.created_at) AS weekday', 'COUNT(o.id) AS count'])
+        .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
+        .groupBy('WEEKDAY(o.created_at)')
+        .getRawMany<{ weekday: string | number; count: string | number }>();
 
-    trendRows.forEach((row) => {
-      const w = Number(row.weekday);
-      if (!isNaN(w) && w >= 0 && w <= 6) {
-        trendsMap.set(w, Number(row.count) || 0);
+      const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+      const trendsMap = new Map<number, number>();
+      for (let i = 0; i < 7; i++) {
+        trendsMap.set(i, 0);
       }
-    });
 
-    const weeklyOrderTrends = dayLabels.map((label, index) => ({
-      label,
-      count: trendsMap.get(index) ?? 0,
-    }));
+      trendRows.forEach((row) => {
+        const w = Number(row.weekday);
+        if (!isNaN(w) && w >= 0 && w <= 6) {
+          trendsMap.set(w, Number(row.count) || 0);
+        }
+      });
+
+      weeklyOrderTrends = dayLabels.map((label, index) => ({
+        label,
+        count: trendsMap.get(index) ?? 0,
+      }));
+    } else if (period === 'month' || (period !== 'quarter' && spanDays <= 31)) {
+      const periodOrders = await this.orderRepo
+        .createQueryBuilder('o')
+        .select(['o.id', 'o.createdAt'])
+        .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
+        .getMany();
+
+      const dailyCountMap = new Map<string, number>();
+      for (const o of periodOrders) {
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const key = this.formatDateKey(d);
+        dailyCountMap.set(key, (dailyCountMap.get(key) ?? 0) + 1);
+      }
+
+      weeklyOrderTrends = [];
+      const cursor = startOfDay(new Date(start));
+      const endBound = endOfDay(new Date(end));
+      while (cursor <= endBound) {
+        const key = this.formatDateKey(cursor);
+        weeklyOrderTrends.push({
+          label: this.formatDayMonth(cursor),
+          count: dailyCountMap.get(key) ?? 0,
+        });
+        cursor.setDate(cursor.getDate() + 1);
+      }
+    } else if (period === 'custom') {
+      // Custom range > 31 days: group by calendar month (Tháng M or Tháng M/YYYY)
+      const periodOrders = await this.orderRepo
+        .createQueryBuilder('o')
+        .select(['o.id', 'o.createdAt'])
+        .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
+        .getMany();
+
+      const monthCountMap = new Map<string, number>();
+      for (const o of periodOrders) {
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        monthCountMap.set(key, (monthCountMap.get(key) ?? 0) + 1);
+      }
+
+      weeklyOrderTrends = this.buildMonthlyBuckets(start, end).map((b) => ({
+        label: b.label,
+        count: monthCountMap.get(b.key) ?? 0,
+      }));
+    } else {
+      const periodOrders = await this.orderRepo
+        .createQueryBuilder('o')
+        .select(['o.id', 'o.createdAt'])
+        .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
+        .getMany();
+
+      const quarterCountMap = new Map<number, number>([
+        [1, 0],
+        [2, 0],
+        [3, 0],
+        [4, 0],
+      ]);
+      for (const o of periodOrders) {
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const q = Math.floor(d.getMonth() / 3) + 1;
+        quarterCountMap.set(q, (quarterCountMap.get(q) ?? 0) + 1);
+      }
+
+      weeklyOrderTrends = this.buildQuarterBuckets().map((b) => ({
+        label: b.label,
+        count: quarterCountMap.get(b.quarter) ?? 0,
+      }));
+    }
 
     // 3. Shift Reconciliation Overview - Joined with users for real driver name
     const shiftsQuery = this.shiftRepo
@@ -1067,14 +1240,12 @@ export class ReportsService {
 
     if (startDate) {
       shiftQuery = shiftQuery.andWhere('shift.start_time >= :startDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        startDate: startOfDay(new Date(startDate)),
+        startDate: this.toLocalDayStart(startDate),
       });
     }
     if (endDate) {
       shiftQuery = shiftQuery.andWhere('shift.start_time <= :endDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        endDate: endOfDay(new Date(endDate)),
+        endDate: this.toLocalDayEnd(endDate),
       });
     }
     if (driverId) {
@@ -1158,14 +1329,12 @@ export class ReportsService {
 
     if (startDate) {
       orderQuery = orderQuery.andWhere('order.updated_at >= :startDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        startDate: startOfDay(new Date(startDate)),
+        startDate: this.toLocalDayStart(startDate),
       });
     }
     if (endDate) {
       orderQuery = orderQuery.andWhere('order.updated_at <= :endDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        endDate: endOfDay(new Date(endDate)),
+        endDate: this.toLocalDayEnd(endDate),
       });
     }
 
@@ -1256,14 +1425,12 @@ export class ReportsService {
 
     if (startDate) {
       qb.andWhere('order.created_at >= :startDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        startDate: startOfDay(new Date(startDate)),
+        startDate: this.toLocalDayStart(startDate),
       });
     }
     if (endDate) {
       qb.andWhere('order.created_at <= :endDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        endDate: endOfDay(new Date(endDate)),
+        endDate: this.toLocalDayEnd(endDate),
       });
     }
     if (status && status !== 'ALL') {
@@ -1354,10 +1521,31 @@ export class ReportsService {
     return { platformRevenue, driverIncome };
   }
 
-  async getAnalytics(days: number) {
-    const end = endOfDay(new Date());
-    const start = startOfDay(new Date());
-    start.setDate(start.getDate() - days);
+  async getAnalytics(days: number, startDate?: string, endDate?: string) {
+    const normalizedDays = Math.max(1, Number(days) || 7);
+    const isCustomRange = Boolean(startDate && endDate);
+    const now = new Date();
+    const { start, end } = isCustomRange
+      ? this.resolveCustomDateBounds(startDate!, endDate!)
+      : {
+          start:
+            normalizedDays <= 7
+              ? startOfWeek(now, { weekStartsOn: 1 })
+              : normalizedDays <= 31
+                ? startOfMonth(now)
+                : startOfYear(now),
+          end:
+            normalizedDays <= 7
+              ? endOfWeek(now, { weekStartsOn: 1 })
+              : normalizedDays <= 31
+                ? endOfMonth(now)
+                : endOfYear(now),
+        };
+
+    const customSpanDays = Math.max(
+      1,
+      Math.floor((end.getTime() - start.getTime()) / (24 * 60 * 60 * 1000)) + 1,
+    );
 
     // ── 1. Revenue Report ──────────────────────────────────────────────
     const deliveredOrders = await this.orderRepo
@@ -1370,32 +1558,150 @@ export class ReportsService {
     let totalPlatformRevenue = 0;
     let totalDriverPayout = 0;
 
-    const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
-    const weekBuckets = dayLabels.map((label) => ({
-      label,
-      grossRevenue: 0,
-      platformRevenue: 0,
-      driverPayout: 0,
-      deliveredOrders: 0,
-    }));
+    type RevenueBucket = {
+      label: string;
+      grossRevenue: number;
+      platformRevenue: number;
+      driverPayout: number;
+      deliveredOrders: number;
+    };
 
-    deliveredOrders.forEach((o) => {
-      const grossFee = this.computeGrossFee(o);
-      const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+    let chartData: RevenueBucket[];
 
-      totalGrossRevenue += grossFee;
-      totalPlatformRevenue += platformRevenue;
-      totalDriverPayout += driverIncome;
+    if (!isCustomRange && normalizedDays <= 7) {
+      const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+      chartData = dayLabels.map((label) => ({
+        label,
+        grossRevenue: 0,
+        platformRevenue: 0,
+        driverPayout: 0,
+        deliveredOrders: 0,
+      }));
 
-      const d = o.createdAt ? new Date(o.createdAt) : new Date();
-      // MySQL WEEKDAY: 0=Mon … 6=Sun  |  JS getDay: 0=Sun … 6=Sat
-      const jsDay = d.getDay();
-      const weekdayIdx = jsDay === 0 ? 6 : jsDay - 1; // map to 0=Mon…6=Sun
-      weekBuckets[weekdayIdx].grossRevenue += grossFee;
-      weekBuckets[weekdayIdx].platformRevenue += platformRevenue;
-      weekBuckets[weekdayIdx].driverPayout += driverIncome;
-      weekBuckets[weekdayIdx].deliveredOrders += 1;
-    });
+      deliveredOrders.forEach((o) => {
+        const grossFee = this.computeGrossFee(o);
+        const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+
+        totalGrossRevenue += grossFee;
+        totalPlatformRevenue += platformRevenue;
+        totalDriverPayout += driverIncome;
+
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const jsDay = d.getDay();
+        const weekdayIdx = jsDay === 0 ? 6 : jsDay - 1;
+        chartData[weekdayIdx].grossRevenue += grossFee;
+        chartData[weekdayIdx].platformRevenue += platformRevenue;
+        chartData[weekdayIdx].driverPayout += driverIncome;
+        chartData[weekdayIdx].deliveredOrders += 1;
+      });
+    } else if (
+      (!isCustomRange && normalizedDays <= 31) ||
+      (isCustomRange && customSpanDays <= 31)
+    ) {
+      // Current calendar month or custom range <= 31 days: daily buckets (dd/MM)
+      chartData = [];
+      const bucketByKey = new Map<string, RevenueBucket>();
+      const cursor = startOfDay(new Date(start));
+      while (cursor <= end) {
+        const key = this.formatDateKey(cursor);
+        const bucket: RevenueBucket = {
+          label: this.formatDayMonth(cursor),
+          grossRevenue: 0,
+          platformRevenue: 0,
+          driverPayout: 0,
+          deliveredOrders: 0,
+        };
+        chartData.push(bucket);
+        bucketByKey.set(key, bucket);
+        cursor.setDate(cursor.getDate() + 1);
+      }
+
+      deliveredOrders.forEach((o) => {
+        const grossFee = this.computeGrossFee(o);
+        const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+
+        totalGrossRevenue += grossFee;
+        totalPlatformRevenue += platformRevenue;
+        totalDriverPayout += driverIncome;
+
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const bucket = bucketByKey.get(this.formatDateKey(d));
+        if (bucket) {
+          bucket.grossRevenue += grossFee;
+          bucket.platformRevenue += platformRevenue;
+          bucket.driverPayout += driverIncome;
+          bucket.deliveredOrders += 1;
+        }
+      });
+    } else if (isCustomRange) {
+      // Custom range > 31 days: monthly buckets (Tháng M or Tháng M/YYYY)
+      const monthBuckets = this.buildMonthlyBuckets(start, end);
+      const bucketByMonthKey = new Map<string, RevenueBucket>();
+      chartData = monthBuckets.map((m) => {
+        const bucket: RevenueBucket = {
+          label: m.label,
+          grossRevenue: 0,
+          platformRevenue: 0,
+          driverPayout: 0,
+          deliveredOrders: 0,
+        };
+        bucketByMonthKey.set(m.key, bucket);
+        return bucket;
+      });
+
+      deliveredOrders.forEach((o) => {
+        const grossFee = this.computeGrossFee(o);
+        const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+
+        totalGrossRevenue += grossFee;
+        totalPlatformRevenue += platformRevenue;
+        totalDriverPayout += driverIncome;
+
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        const bucket = bucketByMonthKey.get(monthKey);
+        if (bucket) {
+          bucket.grossRevenue += grossFee;
+          bucket.platformRevenue += platformRevenue;
+          bucket.driverPayout += driverIncome;
+          bucket.deliveredOrders += 1;
+        }
+      });
+    } else {
+      // Current year grouped into 4 quarters: Quý 1, Quý 2, Quý 3, Quý 4
+      const quarterBuckets = this.buildQuarterBuckets();
+      const bucketByQuarter = new Map<number, RevenueBucket>();
+      chartData = quarterBuckets.map((qb) => {
+        const bucket: RevenueBucket = {
+          label: qb.label,
+          grossRevenue: 0,
+          platformRevenue: 0,
+          driverPayout: 0,
+          deliveredOrders: 0,
+        };
+        bucketByQuarter.set(qb.quarter, bucket);
+        return bucket;
+      });
+
+      deliveredOrders.forEach((o) => {
+        const grossFee = this.computeGrossFee(o);
+        const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+
+        totalGrossRevenue += grossFee;
+        totalPlatformRevenue += platformRevenue;
+        totalDriverPayout += driverIncome;
+
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const q = Math.floor(d.getMonth() / 3) + 1;
+        const bucket = bucketByQuarter.get(q);
+        if (bucket) {
+          bucket.grossRevenue += grossFee;
+          bucket.platformRevenue += platformRevenue;
+          bucket.driverPayout += driverIncome;
+          bucket.deliveredOrders += 1;
+        }
+      });
+    }
 
     const revenueReport = {
       summary: {
@@ -1404,7 +1710,7 @@ export class ReportsService {
         totalDriverPayout,
         deliveredCount: deliveredOrders.length,
       },
-      chartData: weekBuckets,
+      chartData,
     };
 
     // ── 2. Top Drivers by Revenue ──────────────────────────────────────
@@ -1519,8 +1825,13 @@ export class ReportsService {
 
   // ─── Analytics Excel Export ──────────────────────────────────────────
 
-  async generateAnalyticsExcelExport(days: number, type: string): Promise<ExcelJS.Workbook> {
-    const data = await this.getAnalytics(days);
+  async generateAnalyticsExcelExport(
+    days: number,
+    type: string,
+    startDate?: string,
+    endDate?: string,
+  ): Promise<ExcelJS.Workbook> {
+    const data = await this.getAnalytics(days, startDate, endDate);
 
     const workbook = new ExcelJS.Workbook();
     workbook.creator = 'SmartExpress System';
