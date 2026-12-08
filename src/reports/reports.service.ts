@@ -52,6 +52,45 @@ export class ReportsService {
     }
   }
 
+  private formatDateKey(date: Date): string {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  private formatDayMonth(date: Date): string {
+    const d = String(date.getDate()).padStart(2, '0');
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    return `${d}/${m}`;
+  }
+
+  private buildWeeklyBuckets(
+    start: Date,
+    end: Date,
+  ): Array<{ startMs: number; endMs: number; label: string }> {
+    const buckets: Array<{ startMs: number; endMs: number; label: string }> = [];
+    const cursor = startOfDay(new Date(start));
+    const endBound = endOfDay(new Date(end));
+
+    while (cursor <= endBound) {
+      const bucketStart = startOfDay(new Date(cursor));
+      const bucketEnd = endOfDay(new Date(cursor));
+      bucketEnd.setDate(bucketEnd.getDate() + 6);
+      const clampedEnd = bucketEnd > endBound ? endBound : bucketEnd;
+
+      buckets.push({
+        startMs: bucketStart.getTime(),
+        endMs: clampedEnd.getTime(),
+        label: `${this.formatDayMonth(bucketStart)}–${this.formatDayMonth(clampedEnd)}`,
+      });
+
+      cursor.setDate(cursor.getDate() + 7);
+    }
+
+    return buckets;
+  }
+
   private getDateRange(period: 'week' | 'month' | 'custom', startDate?: string, endDate?: string) {
     const now = new Date();
     let start: Date;
@@ -238,32 +277,89 @@ export class ReportsService {
       rateDenominator > 0 ? Number(((successOrders / rateDenominator) * 100).toFixed(1)) : 0;
     const totalCodCollected = Number(kpiRow?.totalCodCollected || 0);
 
-    // 2. Weekly Order Trends using Native SQL Aggregation
-    // WEEKDAY in MySQL: 0 = Mon, 1 = Tue, 2 = Wed, 3 = Thu, 4 = Fri, 5 = Sat, 6 = Sun
-    const trendRows = await this.orderRepo
-      .createQueryBuilder('o')
-      .select(['WEEKDAY(o.created_at) AS weekday', 'COUNT(o.id) AS count'])
-      .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
-      .groupBy('WEEKDAY(o.created_at)')
-      .getRawMany<{ weekday: string | number; count: string | number }>();
+    // 2. Order Trends adapted to selected period:
+    //    - week (7d): T2..CN (weekday buckets)
+    //    - <= 31 days (30d): daily buckets (dd/MM)
+    //    - > 31 days (90d): weekly buckets (dd/MM–dd/MM)
+    const spanDays = Math.max(
+      1,
+      Math.round((end.getTime() - start.getTime()) / (24 * 60 * 60 * 1000)) + 1,
+    );
+    let weeklyOrderTrends: Array<{ label: string; count: number }>;
 
-    const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
-    const trendsMap = new Map<number, number>();
-    for (let i = 0; i < 7; i++) {
-      trendsMap.set(i, 0);
-    }
+    if (period === 'week') {
+      // WEEKDAY in MySQL: 0 = Mon, 1 = Tue, 2 = Wed, 3 = Thu, 4 = Fri, 5 = Sat, 6 = Sun
+      const trendRows = await this.orderRepo
+        .createQueryBuilder('o')
+        .select(['WEEKDAY(o.created_at) AS weekday', 'COUNT(o.id) AS count'])
+        .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
+        .groupBy('WEEKDAY(o.created_at)')
+        .getRawMany<{ weekday: string | number; count: string | number }>();
 
-    trendRows.forEach((row) => {
-      const w = Number(row.weekday);
-      if (!isNaN(w) && w >= 0 && w <= 6) {
-        trendsMap.set(w, Number(row.count) || 0);
+      const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+      const trendsMap = new Map<number, number>();
+      for (let i = 0; i < 7; i++) {
+        trendsMap.set(i, 0);
       }
-    });
 
-    const weeklyOrderTrends = dayLabels.map((label, index) => ({
-      label,
-      count: trendsMap.get(index) ?? 0,
-    }));
+      trendRows.forEach((row) => {
+        const w = Number(row.weekday);
+        if (!isNaN(w) && w >= 0 && w <= 6) {
+          trendsMap.set(w, Number(row.count) || 0);
+        }
+      });
+
+      weeklyOrderTrends = dayLabels.map((label, index) => ({
+        label,
+        count: trendsMap.get(index) ?? 0,
+      }));
+    } else {
+      const dailyRows = await this.orderRepo
+        .createQueryBuilder('o')
+        .select(["DATE_FORMAT(o.created_at, '%Y-%m-%d') AS dateKey", 'COUNT(o.id) AS count'])
+        .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
+        .groupBy("DATE_FORMAT(o.created_at, '%Y-%m-%d')")
+        .getRawMany<{ dateKey: string; count: string | number }>();
+
+      const dailyCountMap = new Map<string, number>();
+      for (const row of dailyRows) {
+        if (row.dateKey) {
+          dailyCountMap.set(String(row.dateKey), Number(row.count) || 0);
+        }
+      }
+
+      if (spanDays <= 31) {
+        weeklyOrderTrends = [];
+        const cursor = startOfDay(new Date(start));
+        const endBound = endOfDay(new Date(end));
+        while (cursor <= endBound) {
+          const key = this.formatDateKey(cursor);
+          weeklyOrderTrends.push({
+            label: this.formatDayMonth(cursor),
+            count: dailyCountMap.get(key) ?? 0,
+          });
+          cursor.setDate(cursor.getDate() + 1);
+        }
+      } else {
+        const weekBuckets = this.buildWeeklyBuckets(start, end);
+        const bucketCounts = weekBuckets.map(() => 0);
+
+        for (const [dateKey, cnt] of dailyCountMap.entries()) {
+          const [y, m, d] = dateKey.split('-').map(Number);
+          if (!y || !m || !d) continue;
+          const ts = new Date(y, m - 1, d, 12, 0, 0).getTime();
+          const idx = weekBuckets.findIndex((b) => ts >= b.startMs && ts <= b.endMs);
+          if (idx >= 0) {
+            bucketCounts[idx] += cnt;
+          }
+        }
+
+        weeklyOrderTrends = weekBuckets.map((b, idx) => ({
+          label: b.label,
+          count: bucketCounts[idx],
+        }));
+      }
+    }
 
     // 3. Shift Reconciliation Overview - Joined with users for real driver name
     const shiftsQuery = this.shiftRepo
@@ -1355,9 +1451,10 @@ export class ReportsService {
   }
 
   async getAnalytics(days: number) {
+    const normalizedDays = Math.max(1, Number(days) || 7);
     const end = endOfDay(new Date());
     const start = startOfDay(new Date());
-    start.setDate(start.getDate() - days);
+    start.setDate(start.getDate() - (normalizedDays - 1));
 
     // ── 1. Revenue Report ──────────────────────────────────────────────
     const deliveredOrders = await this.orderRepo
@@ -1370,32 +1467,106 @@ export class ReportsService {
     let totalPlatformRevenue = 0;
     let totalDriverPayout = 0;
 
-    const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
-    const weekBuckets = dayLabels.map((label) => ({
-      label,
-      grossRevenue: 0,
-      platformRevenue: 0,
-      driverPayout: 0,
-      deliveredOrders: 0,
-    }));
+    type RevenueBucket = {
+      label: string;
+      grossRevenue: number;
+      platformRevenue: number;
+      driverPayout: number;
+      deliveredOrders: number;
+    };
 
-    deliveredOrders.forEach((o) => {
-      const grossFee = this.computeGrossFee(o);
-      const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+    let chartData: RevenueBucket[];
 
-      totalGrossRevenue += grossFee;
-      totalPlatformRevenue += platformRevenue;
-      totalDriverPayout += driverIncome;
+    if (normalizedDays <= 7) {
+      const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+      chartData = dayLabels.map((label) => ({
+        label,
+        grossRevenue: 0,
+        platformRevenue: 0,
+        driverPayout: 0,
+        deliveredOrders: 0,
+      }));
 
-      const d = o.createdAt ? new Date(o.createdAt) : new Date();
-      // MySQL WEEKDAY: 0=Mon … 6=Sun  |  JS getDay: 0=Sun … 6=Sat
-      const jsDay = d.getDay();
-      const weekdayIdx = jsDay === 0 ? 6 : jsDay - 1; // map to 0=Mon…6=Sun
-      weekBuckets[weekdayIdx].grossRevenue += grossFee;
-      weekBuckets[weekdayIdx].platformRevenue += platformRevenue;
-      weekBuckets[weekdayIdx].driverPayout += driverIncome;
-      weekBuckets[weekdayIdx].deliveredOrders += 1;
-    });
+      deliveredOrders.forEach((o) => {
+        const grossFee = this.computeGrossFee(o);
+        const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+
+        totalGrossRevenue += grossFee;
+        totalPlatformRevenue += platformRevenue;
+        totalDriverPayout += driverIncome;
+
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const jsDay = d.getDay();
+        const weekdayIdx = jsDay === 0 ? 6 : jsDay - 1;
+        chartData[weekdayIdx].grossRevenue += grossFee;
+        chartData[weekdayIdx].platformRevenue += platformRevenue;
+        chartData[weekdayIdx].driverPayout += driverIncome;
+        chartData[weekdayIdx].deliveredOrders += 1;
+      });
+    } else if (normalizedDays <= 31) {
+      chartData = [];
+      const bucketByKey = new Map<string, RevenueBucket>();
+      const cursor = startOfDay(new Date(start));
+      while (cursor <= end) {
+        const key = this.formatDateKey(cursor);
+        const bucket: RevenueBucket = {
+          label: this.formatDayMonth(cursor),
+          grossRevenue: 0,
+          platformRevenue: 0,
+          driverPayout: 0,
+          deliveredOrders: 0,
+        };
+        chartData.push(bucket);
+        bucketByKey.set(key, bucket);
+        cursor.setDate(cursor.getDate() + 1);
+      }
+
+      deliveredOrders.forEach((o) => {
+        const grossFee = this.computeGrossFee(o);
+        const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+
+        totalGrossRevenue += grossFee;
+        totalPlatformRevenue += platformRevenue;
+        totalDriverPayout += driverIncome;
+
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const bucket = bucketByKey.get(this.formatDateKey(d));
+        if (bucket) {
+          bucket.grossRevenue += grossFee;
+          bucket.platformRevenue += platformRevenue;
+          bucket.driverPayout += driverIncome;
+          bucket.deliveredOrders += 1;
+        }
+      });
+    } else {
+      const weekWindows = this.buildWeeklyBuckets(start, end);
+      chartData = weekWindows.map((w) => ({
+        label: w.label,
+        grossRevenue: 0,
+        platformRevenue: 0,
+        driverPayout: 0,
+        deliveredOrders: 0,
+      }));
+
+      deliveredOrders.forEach((o) => {
+        const grossFee = this.computeGrossFee(o);
+        const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+
+        totalGrossRevenue += grossFee;
+        totalPlatformRevenue += platformRevenue;
+        totalDriverPayout += driverIncome;
+
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const ts = d.getTime();
+        const idx = weekWindows.findIndex((w) => ts >= w.startMs && ts <= w.endMs);
+        if (idx >= 0) {
+          chartData[idx].grossRevenue += grossFee;
+          chartData[idx].platformRevenue += platformRevenue;
+          chartData[idx].driverPayout += driverIncome;
+          chartData[idx].deliveredOrders += 1;
+        }
+      });
+    }
 
     const revenueReport = {
       summary: {
@@ -1404,7 +1575,7 @@ export class ReportsService {
         totalDriverPayout,
         deliveredCount: deliveredOrders.length,
       },
-      chartData: weekBuckets,
+      chartData,
     };
 
     // ── 2. Top Drivers by Revenue ──────────────────────────────────────
