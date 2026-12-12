@@ -835,13 +835,27 @@ export class DriversService {
    * Access: ADMIN, DISPATCHER, DRIVER (self only).
    */
   async updateShiftStatus(userId: string, dto: UpdateShiftStatusDto, currentUser: JwtPayload) {
-    if (currentUser.role === UserRole.DRIVER && currentUser.sub !== userId) {
-      throw new ForbiddenException('Drivers can only update their own shift status');
+    if (currentUser.role === UserRole.DRIVER) {
+      if (currentUser.sub !== userId) {
+        throw new ForbiddenException('Drivers can only update their own shift status');
+      }
+      throw new ConflictException(
+        'Vui lòng sử dụng luồng mở ca (POST /shifts/open) hoặc chốt ca & đối soát COD (POST /shifts/:id/close) thay vì đổi trực tiếp trạng thái tài xế.',
+      );
     }
 
     const driver = await this.driverRepo.findOne({ where: { userId } });
     if (!driver) {
       throw new NotFoundException(`Driver profile with user ID '${userId}' not found`);
+    }
+
+    if (
+      driver.currentShiftStatus === String(DriverShiftStatus.BUSY) &&
+      dto.currentShiftStatus !== DriverShiftStatus.BUSY
+    ) {
+      throw new ConflictException(
+        'Tài xế đang bận giao tuyến (BUSY), không thể ghi đè trực tiếp trạng thái ca.',
+      );
     }
 
     driver.currentShiftStatus = dto.currentShiftStatus;
@@ -1277,8 +1291,12 @@ export class DriversService {
     }
     const availableDepotNames = allDepots.map((d) => d.name).filter(Boolean);
 
-    const dbEmails = new Set(existingUsers.map((u) => (u.email || '').trim().toLowerCase()));
-    const dbPhones = new Set(existingUsers.map((u) => (u.phone || '').trim()));
+    const dbEmails = new Set(
+      existingUsers.map((u) => (u.email || '').trim().toLowerCase()).filter((e) => e.length > 0),
+    );
+    const dbPhones = new Set(
+      existingUsers.map((u) => (u.phone || '').trim()).filter((p) => p.length > 0),
+    );
     const dbPlates = new Set(
       existingDrivers.map((d) => (d.licensePlate || '').trim().toUpperCase()),
     );

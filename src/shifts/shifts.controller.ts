@@ -21,6 +21,7 @@ import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
  * so @UseGuards() decorators are not needed here.
  */
 @Controller()
+@Roles(UserRole.DRIVER)
 export class ShiftsController {
   constructor(private readonly shiftsService: ShiftsService) {}
 

@@ -64,7 +64,11 @@ export class UsersController {
   @Post('import')
   @Roles(UserRole.ADMIN)
   @HttpCode(HttpStatus.OK)
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: 10 * 1024 * 1024 },
+    }),
+  )
   importUsers(@UploadedFile() file: Express.Multer.File) {
     return this.usersService.importExcel(file);
   }

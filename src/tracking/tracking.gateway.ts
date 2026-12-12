@@ -17,19 +17,14 @@ import { Throttle } from '@nestjs/throttler';
 import { WsThrottlerGuard } from './guards/ws-throttler.guard';
 import { TrackingLog } from '../entities/tracking-log.entity';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
-import { User, UserRole } from '../entities/user.entity';
+import { User, UserRole, UserStatus } from '../entities/user.entity';
+import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 
 interface UpdateLocationPayload {
   shiftId?: string;
   latitude: number;
   longitude: number;
   batteryLevel?: number;
-}
-
-interface JwtPayload {
-  sub: string;
-  email: string;
-  role: UserRole;
 }
 
 interface AuthenticatedSocket extends Socket {
@@ -118,11 +113,32 @@ export class TrackingGateway implements OnGatewayConnection, OnGatewayDisconnect
 
       const { sub: userId, role } = payload;
 
+      // Explicitly block CUSTOMER role from connecting to internal fleet live-tracking WebSocket
+      const roleStr = String(role);
+      if (roleStr === String(UserRole.CUSTOMER)) {
+        this.logger.warn(`[WS] Client ${client.id} rejected: CUSTOMER role forbidden`);
+        client.emit('connection_error', {
+          message: 'Forbidden: CUSTOMER role cannot access live fleet tracking',
+        });
+        client.disconnect(true);
+        return;
+      }
+
+      // Verify user is still active in DB (guard against revoked/deactivated accounts)
+      if (typeof this.userRepo?.findOne === 'function') {
+        const dbUser = await this.userRepo.findOne({ where: { id: userId } });
+        if (dbUser && dbUser.status !== UserStatus.ACTIVE) {
+          this.logger.warn(`[WS] Client ${client.id} rejected: user ${userId} is ${dbUser.status}`);
+          client.emit('connection_error', { message: 'Unauthorized: account inactive' });
+          client.disconnect(true);
+          return;
+        }
+      }
+
       // Task 12.1 Task 2: Strictly check JWT payload role
       // - DISPATCHER or ADMIN -> dispatchers room
       // - DRIVER -> active_drivers room
-      // - Invalid role -> disconnect immediately
-      const roleStr = String(role);
+      // - Any other role -> disconnect immediately
       if (roleStr === 'DISPATCHER' || roleStr === 'ADMIN') {
         await client.join('dispatchers');
         this.logger.log(`[WS] ${roleStr} ${userId} connected → room: dispatchers`);

@@ -8,7 +8,7 @@ export class OrderStatusHistory {
   @Column({ name: 'order_id', type: 'varchar', length: 36 })
   orderId: string;
 
-  @Column({ name: 'status', type: 'varchar', length: 20 })
+  @Column({ name: 'status', type: 'varchar', length: 30 })
   status: string;
 
   @Column({ name: 'note', type: 'text', nullable: true })

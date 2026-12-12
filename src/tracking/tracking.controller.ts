@@ -6,9 +6,12 @@ import {
   Param,
   HttpException,
   HttpStatus,
+  Inject,
   Optional,
   ForbiddenException,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In, Not } from 'typeorm';
 import { TrackingLog } from '../entities/tracking-log.entity';
@@ -18,20 +21,15 @@ import { Stop } from '../entities/stop.entity';
 import { User, UserRole } from '../entities/user.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
 import { SimulationService } from './simulation.service';
+import { S3Service } from '../s3/s3.service';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { UpdateLocationDto } from './dto/update-location.dto';
 import { v4 as uuidv4 } from 'uuid';
 
-interface LocationDto {
-  driverId: string;
-  lat: number;
-  lng: number;
-  speed?: number;
-  heading?: number;
-}
-
 @Controller()
+@Roles(UserRole.ADMIN, UserRole.DISPATCHER, UserRole.DRIVER)
 export class TrackingController {
   constructor(
     @InjectRepository(TrackingLog) private readonly logRepo: Repository<TrackingLog>,
@@ -43,6 +41,11 @@ export class TrackingController {
     @Optional()
     @InjectRepository(ProofOfDelivery)
     private readonly podRepo?: Repository<ProofOfDelivery>,
+    @Optional()
+    private readonly s3Service?: S3Service,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
 
   /**
@@ -198,7 +201,7 @@ export class TrackingController {
    */
   @Post('driver/location')
   @Roles(UserRole.DRIVER, UserRole.ADMIN, UserRole.DISPATCHER)
-  async postLocation(@Body() dto: LocationDto, @CurrentUser() user: JwtPayload) {
+  async postLocation(@Body() dto: UpdateLocationDto, @CurrentUser() user: JwtPayload) {
     if (user?.role === UserRole.DRIVER && user.sub !== dto.driverId) {
       throw new ForbiddenException('Bạn chỉ có thể cập nhật vị trí của chính mình');
     }
@@ -276,7 +279,7 @@ export class TrackingController {
     // Load stops with order data
     const stops = await this.stopRepo.find({
       where: { routeId: route.id },
-      relations: ['order'],
+      relations: ['order', 'order.customer'],
       order: { sequenceNo: 'ASC' },
     });
 
@@ -307,53 +310,85 @@ export class TrackingController {
         status: route.status,
         polyline,
       },
-      stops: stops.map((s) => {
-        const pod = podMap.get(s.id);
-        const rescheduledDate = pod?.rescheduledDate ?? null;
-        const failureReason = pod?.failureReason ?? null;
-        const confirmedAt = pod?.confirmedAt ?? null;
-        return {
-          id: s.id,
-          routeId: s.routeId,
-          orderId: s.orderId,
-          sequenceNo: s.sequenceNo,
-          status: s.status,
-          arrivedAt: s.arrivedAt,
-          rescheduledDate,
-          failureReason,
-          confirmedAt,
-          pod: pod
-            ? {
-                id: pod.id,
-                stopId: pod.stopId,
-                failureReason: pod.failureReason,
-                rescheduledDate: pod.rescheduledDate,
-                confirmedAt: pod.confirmedAt,
-                photoUrl: pod.photoUrl,
-                codCollected: Number(pod.codCollected) || 0,
-              }
-            : null,
-          order: s.order
-            ? {
-                id: s.order.id,
-                code: s.order.code,
-                receiverName: s.order.receiverName,
-                receiverPhone: s.order.receiverPhone,
-                deliveryAddress: s.order.deliveryAddress,
-                latitude: Number(s.order.latitude),
-                longitude: Number(s.order.longitude),
-                lat: Number(s.order.latitude),
-                lng: Number(s.order.longitude),
-                codAmount: Number(s.order.codAmount),
-                status: s.order.status,
-                rescheduledDate,
-                failureReason,
-                confirmedAt,
-                createdAt: s.order.createdAt,
-              }
-            : null,
-        };
-      }),
+      stops: await Promise.all(
+        stops.map(async (s) => {
+          const pod = podMap.get(s.id);
+          const rescheduledDate = pod?.rescheduledDate ?? null;
+          const failureReason = pod?.failureReason ?? null;
+          const confirmedAt = pod?.confirmedAt ?? null;
+          const presignedPhotoUrl =
+            pod?.photoUrl && this.s3Service
+              ? await this.s3Service.getPresignedUrl(pod.photoUrl).catch(() => pod.photoUrl)
+              : (pod?.photoUrl ?? null);
+          return {
+            id: s.id,
+            routeId: s.routeId,
+            orderId: s.orderId,
+            sequenceNo: s.sequenceNo,
+            status: s.status,
+            arrivedAt: s.arrivedAt,
+            rescheduledDate,
+            failureReason,
+            confirmedAt,
+            pod: pod
+              ? {
+                  id: pod.id,
+                  stopId: pod.stopId,
+                  failureReason: pod.failureReason,
+                  rescheduledDate: pod.rescheduledDate,
+                  confirmedAt: pod.confirmedAt,
+                  photoUrl: presignedPhotoUrl,
+                  codCollected: Number(pod.codCollected) || 0,
+                }
+              : null,
+            order: s.order
+              ? {
+                  id: s.order.id,
+                  code: s.order.code,
+                  senderName: s.order.senderName ?? null,
+                  senderPhone: s.order.senderPhone ?? null,
+                  pickupAddress: s.order.pickupAddress ?? null,
+                  receiverName: s.order.receiverName,
+                  receiverPhone: s.order.receiverPhone,
+                  deliveryAddress: s.order.deliveryAddress,
+                  latitude: Number(s.order.latitude),
+                  longitude: Number(s.order.longitude),
+                  lat: Number(s.order.latitude),
+                  lng: Number(s.order.longitude),
+                  weightKg: Number(s.order.weightKg ?? 0),
+                  volumeM3: Number(s.order.volumeM3 ?? 0),
+                  itemName: s.order.itemName ?? null,
+                  serviceType: s.order.serviceType ?? null,
+                  pickupMethod: s.order.pickupMethod ?? null,
+                  declaredValue: Number(s.order.declaredValue ?? 0),
+                  notes: s.order.notes ?? null,
+                  customer: s.order.customer
+                    ? {
+                        fullName: s.order.customer.fullName,
+                        phone: s.order.customer.phone ?? null,
+                      }
+                    : null,
+                  codAmount: Number(s.order.codAmount),
+                  deliveryFee: Number(s.order.deliveryFee ?? 0),
+                  insuranceFee: Number(s.order.insuranceFee ?? 0),
+                  feePayer: s.order.feePayer ?? 'SENDER',
+                  driverCollectAmount:
+                    s.order.driverCollectAmount !== undefined &&
+                    s.order.driverCollectAmount !== null
+                      ? Number(s.order.driverCollectAmount)
+                      : Number(s.order.codAmount ?? 0),
+                  codSettlementStatus: s.order.codSettlementStatus ?? 'NONE',
+                  shortfallAmount: Number(s.order.shortfallAmount ?? 0),
+                  status: s.order.status,
+                  rescheduledDate,
+                  failureReason,
+                  confirmedAt,
+                  createdAt: s.order.createdAt,
+                }
+              : null,
+          };
+        }),
+      ),
       orders: stops
         .filter((s) => s.order)
         .map((s) => {
@@ -370,6 +405,13 @@ export class TrackingController {
             latitude: Number(s.order.latitude),
             longitude: Number(s.order.longitude),
             codAmount: Number(s.order.codAmount),
+            deliveryFee: Number(s.order.deliveryFee ?? 0),
+            insuranceFee: Number(s.order.insuranceFee ?? 0),
+            feePayer: s.order.feePayer ?? 'SENDER',
+            driverCollectAmount:
+              s.order.driverCollectAmount !== undefined && s.order.driverCollectAmount !== null
+                ? Number(s.order.driverCollectAmount)
+                : Number(s.order.codAmount ?? 0),
             status: s.order.status,
             stopStatus: s.status,
             sequenceNo: s.sequenceNo,
@@ -399,6 +441,7 @@ export class TrackingController {
 
     driver.currentShiftStatus = 'OFFLINE';
     await this.driverRepo.save(driver);
+    await this.cacheManager?.del('dashboard_stats').catch(() => undefined);
 
     return { success: true };
   }
@@ -418,8 +461,11 @@ export class TrackingController {
       throw new HttpException('Driver not found', HttpStatus.NOT_FOUND);
     }
 
-    driver.currentShiftStatus = 'ONLINE_READY';
-    await this.driverRepo.save(driver);
+    if (driver.currentShiftStatus !== 'BUSY') {
+      driver.currentShiftStatus = 'ONLINE_READY';
+      await this.driverRepo.save(driver);
+    }
+    await this.cacheManager?.del('dashboard_stats').catch(() => undefined);
 
     return { success: true };
   }

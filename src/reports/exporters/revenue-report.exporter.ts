@@ -16,7 +16,7 @@ export class RevenueReportExporter implements IReportExporter {
 
     applyAnalyticsSheetHeader(sheet, 'SMARTEXPRESS LOGISTICS - BÁO CÁO DOANH THU', [
       'STT',
-      'Ngày',
+      'Thời gian',
       'Tổng cước vận chuyển',
       'Doanh thu nền tảng (15%)',
       'Chi trả tài xế (85%)',
@@ -39,7 +39,7 @@ export class RevenueReportExporter implements IReportExporter {
 
     sheet.columns = [
       { width: 6 },
-      { width: 10 },
+      { width: 18 },
       { width: 28 },
       { width: 28 },
       { width: 28 },

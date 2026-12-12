@@ -6,6 +6,8 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Inject,
+  Optional,
   Param,
   Patch,
   Post,
@@ -14,6 +16,8 @@ import {
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { DriversService } from './drivers.service';
@@ -31,8 +35,20 @@ import { UserRole } from '../entities/user.entity';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 
 @Controller('drivers')
+@Roles(UserRole.ADMIN, UserRole.DISPATCHER, UserRole.DRIVER)
 export class DriversController {
-  constructor(private readonly driversService: DriversService) {}
+  constructor(
+    private readonly driversService: DriversService,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
+  ) {}
+
+  private async invalidateDashboardCache(): Promise<void> {
+    if (this.cacheManager) {
+      await this.cacheManager.del('dashboard_stats').catch(() => undefined);
+    }
+  }
 
   @Get('all')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
@@ -66,9 +82,15 @@ export class DriversController {
   @Post('import')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
   @HttpCode(HttpStatus.OK)
-  @UseInterceptors(FileInterceptor('file'))
-  importDrivers(@UploadedFile() file: Express.Multer.File) {
-    return this.driversService.importExcel(file);
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: 10 * 1024 * 1024 },
+    }),
+  )
+  async importDrivers(@UploadedFile() file: Express.Multer.File) {
+    const res = await this.driversService.importExcel(file);
+    await this.invalidateDashboardCache();
+    return res;
   }
 
   /**
@@ -200,8 +222,10 @@ export class DriversController {
   @Post()
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
   @HttpCode(HttpStatus.CREATED)
-  createDriverAccount(@Body() dto: CreateDriverAccountDto) {
-    return this.driversService.createDriverAccount(dto);
+  async createDriverAccount(@Body() dto: CreateDriverAccountDto) {
+    const res = await this.driversService.createDriverAccount(dto);
+    await this.invalidateDashboardCache();
+    return res;
   }
 
   /**
@@ -212,8 +236,10 @@ export class DriversController {
   @Post(':userId')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
   @HttpCode(HttpStatus.CREATED)
-  create(@Param('userId') userId: string, @Body() dto: CreateDriverDto) {
-    return this.driversService.create(userId, dto);
+  async create(@Param('userId') userId: string, @Body() dto: CreateDriverDto) {
+    const res = await this.driversService.create(userId, dto);
+    await this.invalidateDashboardCache();
+    return res;
   }
 
   /**
@@ -234,12 +260,14 @@ export class DriversController {
    */
   @Patch(':userId/shift-status')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER, UserRole.DRIVER)
-  updateShiftStatus(
+  async updateShiftStatus(
     @Param('userId') userId: string,
     @Body() dto: UpdateShiftStatusDto,
     @CurrentUser() currentUser: JwtPayload,
   ) {
-    return this.driversService.updateShiftStatus(userId, dto, currentUser);
+    const res = await this.driversService.updateShiftStatus(userId, dto, currentUser);
+    await this.invalidateDashboardCache();
+    return res;
   }
 
   /**
@@ -249,7 +277,9 @@ export class DriversController {
    */
   @Delete(':userId')
   @Roles(UserRole.ADMIN)
-  remove(@Param('userId') userId: string) {
-    return this.driversService.remove(userId);
+  async remove(@Param('userId') userId: string) {
+    const res = await this.driversService.remove(userId);
+    await this.invalidateDashboardCache();
+    return res;
   }
 }

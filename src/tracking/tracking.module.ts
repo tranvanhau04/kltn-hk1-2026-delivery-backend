@@ -12,6 +12,7 @@ import { Stop } from '../entities/stop.entity';
 import { User } from '../entities/user.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
 import { AuthModule } from '../auth/auth.module';
+import { S3Module } from '../s3/s3.module';
 
 /**
  * TrackingModule — Manages GPS tracking via REST (TrackingController)
@@ -24,6 +25,7 @@ import { AuthModule } from '../auth/auth.module';
   imports: [
     TypeOrmModule.forFeature([TrackingLog, Shift, Driver, Route, Stop, User, ProofOfDelivery]),
     AuthModule, // provides JwtService for TrackingGateway JWT verification
+    S3Module, // provides S3Service to presign POD photo URLs in driver route payloads
   ],
   controllers: [TrackingController],
   providers: [TrackingGateway, WsThrottlerGuard, SimulationService],

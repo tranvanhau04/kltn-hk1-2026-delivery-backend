@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { VrpController } from './vrp.controller';
 import { VrpService } from './vrp.service';
+import { PureCvrpSolver } from './pure-cvrp.solver';
 import { GraphService } from './graph.service';
 import { MaxFlowService } from './max-flow.service';
 import { OsrmDistanceStrategy } from './strategies/osrm-distance.strategy';
@@ -20,9 +21,11 @@ import { ZoneDriver } from '../entities/zone-driver.entity';
   providers: [
     OsrmDistanceStrategy,
     HaversineFallbackStrategy,
+    PureCvrpSolver,
     VrpService,
     GraphService,
     MaxFlowService,
   ],
+  exports: [OsrmDistanceStrategy, HaversineFallbackStrategy, PureCvrpSolver, VrpService],
 })
 export class VrpModule {}

@@ -5,14 +5,22 @@
  */
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { ShiftsService } from './shifts.service';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { Route } from '../entities/route.entity';
 import { Stop } from '../entities/stop.entity';
-import { Order, OrderStatus } from '../entities/order.entity';
+import { CodSettlementStatus, FeePayer, Order, OrderStatus } from '../entities/order.entity';
+import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Depot } from '../entities/depot.entity';
+import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
+import { PickupTask, PickupTaskStatus } from '../entities/pickup-task.entity';
 import { DataSource } from 'typeorm';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { UserRole } from '../entities/user.entity';
@@ -118,6 +126,7 @@ describe('ShiftsService', () => {
 
   const mockRouteRepo = {
     createQueryBuilder: jest.fn(),
+    find: jest.fn().mockResolvedValue([]),
   };
 
   const mockStopRepo = {
@@ -125,10 +134,19 @@ describe('ShiftsService', () => {
     count: jest.fn(),
   };
 
+  const mockPodRepo = {
+    findBy: jest.fn().mockResolvedValue([]),
+  };
+
   const mockOrderRepo = {};
 
   const mockDepotRepo = {
     findOne: jest.fn(),
+  };
+
+  const mockPickupTaskRepo = {
+    count: jest.fn().mockResolvedValue(0),
+    find: jest.fn().mockResolvedValue([]),
   };
 
   const mockEntityManager = {
@@ -160,6 +178,8 @@ describe('ShiftsService', () => {
         { provide: getRepositoryToken(Stop), useValue: mockStopRepo },
         { provide: getRepositoryToken(Order), useValue: mockOrderRepo },
         { provide: getRepositoryToken(Depot), useValue: mockDepotRepo },
+        { provide: getRepositoryToken(ProofOfDelivery), useValue: mockPodRepo },
+        { provide: getRepositoryToken(PickupTask), useValue: mockPickupTaskRepo },
         { provide: DataSource, useValue: mockDataSource },
       ],
     }).compile();
@@ -173,7 +193,11 @@ describe('ShiftsService', () => {
       orderBy: jest.fn().mockReturnThis(),
       getOne: jest.fn().mockResolvedValue(null),
     });
+    mockRouteRepo.find.mockResolvedValue([]);
+    mockPodRepo.findBy.mockResolvedValue([]);
     mockStopRepo.count.mockResolvedValue(0);
+    mockPickupTaskRepo.count.mockResolvedValue(0);
+    mockPickupTaskRepo.find.mockResolvedValue([]);
   });
 
   // ─── openShift() ──────────────────────────────────────────────────────────────
@@ -232,6 +256,23 @@ describe('ShiftsService', () => {
       expect(mockShiftRepo.create).toHaveBeenCalledWith(
         expect.objectContaining({ startingCashCod: 200000 }),
       );
+    });
+
+    it('should NOT overwrite a BUSY driver status back to ONLINE_READY when openShift is re-called', async () => {
+      const busyDriver = makeMockDriver();
+      busyDriver.currentShiftStatus = DriverShiftStatus.BUSY;
+      const existingShift = makeMockShift();
+
+      mockDriverRepo.findOne.mockResolvedValueOnce(busyDriver);
+      mockEntityManager.findOne
+        .mockResolvedValueOnce(busyDriver)
+        .mockResolvedValueOnce(existingShift);
+
+      const result = await service.openShift({}, makeDriverJwt());
+
+      expect(result.success).toBe(true);
+      expect(result.shift.id).toBe(existingShift.id);
+      expect(mockEntityManager.update).not.toHaveBeenCalled();
     });
   });
 
@@ -396,6 +437,78 @@ describe('ShiftsService', () => {
       expect(result.summary.pendingStopsWarning).toBe('Còn 2 điểm dừng chưa hoàn thành');
       expect(result.summary.codDifference).toBe(0);
     });
+
+    it('should throw ConflictException when driver still holds PICKED_UP parcels', async () => {
+      const openShift = makeMockShift({ status: ShiftStatus.OPEN });
+      mockDriverRepo.findOne.mockResolvedValue(makeMockDriver());
+      mockShiftRepo.findOne.mockResolvedValue(openShift);
+      mockPickupTaskRepo.count.mockResolvedValueOnce(1);
+
+      await expect(
+        service.closeShiftById('shift-uuid-1', { codSubmitted: 0 }, makeDriverJwt()),
+      ).rejects.toThrow(ConflictException);
+    });
+
+    it('should release ASSIGNED/PICKING_UP pickup tasks to CANCELLED and revert orders to CONFIRMED on shift close', async () => {
+      const openShift = makeMockShift({ status: ShiftStatus.OPEN, codCollected: 0 });
+      mockDriverRepo.findOne.mockResolvedValue(makeMockDriver());
+      mockShiftRepo.findOne.mockResolvedValue(openShift);
+      mockShiftRepo.save.mockImplementation((s: Shift) => Promise.resolve(s));
+      mockDriverRepo.update.mockResolvedValue({});
+      mockPickupTaskRepo.count.mockResolvedValueOnce(0);
+      mockPickupTaskRepo.find.mockResolvedValueOnce([
+        {
+          id: 'pt-1',
+          orderId: 'order-pickup-1',
+          driverId: 'user-driver-1',
+          status: PickupTaskStatus.ASSIGNED,
+        },
+        {
+          id: 'pt-2',
+          orderId: 'order-pickup-2',
+          driverId: 'user-driver-1',
+          status: PickupTaskStatus.PICKING_UP,
+        },
+      ]);
+
+      const result = await service.closeShiftById(
+        'shift-uuid-1',
+        { codSubmitted: 0 },
+        makeDriverJwt(),
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.summary.releasedPickupsCount).toBe(2);
+      expect(mockEntityManager.update).toHaveBeenCalledWith(
+        PickupTask,
+        expect.anything(),
+        expect.objectContaining({
+          status: PickupTaskStatus.CANCELLED,
+          activeOrderId: null,
+        }),
+      );
+      expect(mockEntityManager.update).toHaveBeenCalledWith(
+        Order,
+        expect.anything(),
+        expect.objectContaining({
+          status: OrderStatus.CONFIRMED,
+          pickupDriverId: null,
+        }),
+      );
+      expect(mockEntityManager.save).toHaveBeenCalledWith(
+        OrderStatusHistory,
+        expect.arrayContaining([
+          expect.objectContaining({
+            orderId: 'order-pickup-1',
+            status: OrderStatus.CONFIRMED,
+          }),
+          expect.objectContaining({
+            orderId: 'order-pickup-2',
+            status: OrderStatus.CONFIRMED,
+          }),
+        ]),
+      );
+    });
   });
 
   // ─── getActiveRoute() ─────────────────────────────────────────────────────────
@@ -471,6 +584,56 @@ describe('ShiftsService', () => {
       expect(stop?.order?.code).toBe('ORD-001');
       expect(stop?.order?.receiverName).toBe('Receiver 1');
     });
+
+    it('should serialize Phase 5.6 COD fields (deliveryFee, insuranceFee, feePayer, driverCollectAmount, codSettlementStatus, shortfallAmount)', async () => {
+      mockDriverRepo.findOne.mockResolvedValue(makeMockDriver());
+      mockRouteRepo.createQueryBuilder.mockReturnValue(buildRoutesQb(makeMockRoute()));
+
+      const senderStop = makeMockStop(1, OrderStatus.ASSIGNED);
+      senderStop.order = {
+        ...senderStop.order!,
+        codAmount: 250000,
+        deliveryFee: 25000,
+        insuranceFee: 5000,
+        feePayer: FeePayer.SENDER,
+        driverCollectAmount: 250000,
+        codSettlementStatus: CodSettlementStatus.PENDING_COLLECTION,
+        shortfallAmount: 0,
+      };
+
+      const receiverShortfallStop = makeMockStop(2, OrderStatus.DELIVERED);
+      receiverShortfallStop.order = {
+        ...receiverShortfallStop.order!,
+        codAmount: 300000,
+        deliveryFee: 25000,
+        insuranceFee: 5000,
+        feePayer: FeePayer.RECEIVER,
+        driverCollectAmount: 330000,
+        codSettlementStatus: CodSettlementStatus.SHORTFALL_PENDING_REVIEW,
+        shortfallAmount: 30000,
+      };
+
+      mockStopRepo.find.mockResolvedValue([senderStop, receiverShortfallStop]);
+      mockDepotRepo.findOne.mockResolvedValue(makeMockDepot());
+
+      const result = await service.getActiveRoute(makeDriverJwt());
+
+      const firstOrder = result.route?.stops[0]?.order;
+      expect(firstOrder?.feePayer).toBe(FeePayer.SENDER);
+      expect(firstOrder?.deliveryFee).toBe(25000);
+      expect(firstOrder?.insuranceFee).toBe(5000);
+      expect(firstOrder?.driverCollectAmount).toBe(250000);
+      expect(firstOrder?.codSettlementStatus).toBe(CodSettlementStatus.PENDING_COLLECTION);
+      expect(firstOrder?.shortfallAmount).toBe(0);
+
+      const secondOrder = result.route?.stops[1]?.order;
+      expect(secondOrder?.feePayer).toBe(FeePayer.RECEIVER);
+      expect(secondOrder?.deliveryFee).toBe(25000);
+      expect(secondOrder?.insuranceFee).toBe(5000);
+      expect(secondOrder?.driverCollectAmount).toBe(330000);
+      expect(secondOrder?.codSettlementStatus).toBe(CodSettlementStatus.SHORTFALL_PENDING_REVIEW);
+      expect(secondOrder?.shortfallAmount).toBe(30000);
+    });
   });
 
   // ─── getShiftSummary() ────────────────────────────────────────────────────────
@@ -500,13 +663,13 @@ describe('ShiftsService', () => {
       expect(result.pendingCodAmount).toBe(0);
     });
 
-    it('should count delivered orders, failed orders, and accumulate COD amount', async () => {
+    it('should count delivered orders, failed orders, and accumulate actual POD COD amount (not blindly order.codAmount)', async () => {
       const freshDriver = {
         ...makeMockDriver(),
         currentShiftStatus: DriverShiftStatus.ONLINE_READY,
       };
       mockDriverRepo.findOne.mockResolvedValue(freshDriver);
-      mockShiftRepo.findOne.mockResolvedValue(makeMockShift());
+      mockShiftRepo.findOne.mockResolvedValue(makeMockShift({ codCollected: 200000 }));
       mockRouteRepo.createQueryBuilder.mockReturnValue(buildRoutesQb(makeMockRoute()));
 
       const stops = [
@@ -515,13 +678,115 @@ describe('ShiftsService', () => {
         makeMockStop(3, OrderStatus.DELIVERED), // cod: 100000
       ];
       mockStopRepo.find.mockResolvedValue(stops);
+      mockPodRepo.findBy.mockResolvedValue([
+        { id: 'pod-1', stopId: 'stop-1', codCollected: 100000 } as ProofOfDelivery,
+        { id: 'pod-3', stopId: 'stop-3', codCollected: 100000 } as ProofOfDelivery,
+      ]);
 
       const result = await service.getShiftSummary(makeDriverJwt());
 
       expect(result.assignedOrdersCount).toBe(3);
       expect(result.deliveredOrdersCount).toBe(2);
       expect(result.failedOrdersCount).toBe(1);
-      expect(result.pendingCodAmount).toBe(200000); // 2 × 100000
+      expect(result.expectedCodAmount).toBe(200000);
+      expect(result.collectedCodAmount).toBe(200000);
+      expect(result.pendingCodAmount).toBe(200000);
+      expect(result.podShortfallAmount).toBe(0);
+      expect(result.shortfallOrdersCount).toBe(0);
+    });
+
+    it('should reflect RECEIVER feePayer driverCollectAmount and actual POD shortfall accurately', async () => {
+      const freshDriver = {
+        ...makeMockDriver(),
+        currentShiftStatus: DriverShiftStatus.ONLINE_READY,
+      };
+      mockDriverRepo.findOne.mockResolvedValue(freshDriver);
+      mockShiftRepo.findOne.mockResolvedValue(
+        makeMockShift({ codCollected: 500000, codSubmitted: 0 }),
+      );
+      mockRouteRepo.createQueryBuilder.mockReturnValue(buildRoutesQb(makeMockRoute()));
+
+      const stop1 = makeMockStop(1, OrderStatus.DELIVERED);
+      stop1.order = {
+        ...stop1.order!,
+        codAmount: 300000,
+        deliveryFee: 25000,
+        insuranceFee: 5000,
+        feePayer: FeePayer.RECEIVER,
+        driverCollectAmount: 330000,
+        codSettlementStatus: CodSettlementStatus.SHORTFALL_PENDING_REVIEW,
+      };
+
+      const stop2 = makeMockStop(2, OrderStatus.DELIVERED);
+      stop2.order = {
+        ...stop2.order!,
+        codAmount: 200000,
+        deliveryFee: 20000,
+        insuranceFee: 0,
+        feePayer: FeePayer.SENDER,
+        driverCollectAmount: 200000,
+        codSettlementStatus: CodSettlementStatus.COLLECTED_BY_DRIVER,
+      };
+
+      mockStopRepo.find.mockResolvedValue([stop1, stop2]);
+      mockPodRepo.findBy.mockResolvedValue([
+        // Driver collected only 300k out of 330k on RECEIVER order
+        { id: 'pod-1', stopId: 'stop-1', codCollected: 300000 } as ProofOfDelivery,
+        { id: 'pod-2', stopId: 'stop-2', codCollected: 200000 } as ProofOfDelivery,
+      ]);
+
+      const result = await service.getShiftSummary(makeDriverJwt());
+
+      expect(result.expectedCodAmount).toBe(530000); // 330k + 200k
+      expect(result.collectedCodAmount).toBe(500000); // 300k + 200k actual POD
+      expect(result.pendingCodAmount).toBe(500000);
+      expect(result.submittedCodAmount).toBe(0);
+      expect(result.discrepancyAmount).toBe(500000);
+      expect(result.podShortfallAmount).toBe(30000);
+      expect(result.shortfallOrdersCount).toBe(1);
+    });
+
+    it('should keep accurate COD summary when route already COMPLETED while shift is still OPEN', async () => {
+      const freshDriver = {
+        ...makeMockDriver(),
+        currentShiftStatus: DriverShiftStatus.ONLINE_READY,
+      };
+      mockDriverRepo.findOne.mockResolvedValue(freshDriver);
+      mockShiftRepo.findOne.mockResolvedValue(
+        makeMockShift({ id: 'shift-open-1', codCollected: 330000, codSubmitted: 0 }),
+      );
+      mockRouteRepo.createQueryBuilder.mockReturnValue(buildRoutesQb(null));
+      mockRouteRepo.find.mockResolvedValue([
+        {
+          ...makeMockRoute(),
+          id: 'route-completed-1',
+          shiftId: 'shift-open-1',
+          status: 'COMPLETED',
+        },
+      ]);
+
+      const stop1 = makeMockStop(1, OrderStatus.DELIVERED);
+      stop1.order = {
+        ...stop1.order!,
+        codAmount: 300000,
+        deliveryFee: 25000,
+        insuranceFee: 5000,
+        feePayer: FeePayer.RECEIVER,
+        driverCollectAmount: 330000,
+        codSettlementStatus: CodSettlementStatus.COLLECTED_BY_DRIVER,
+      };
+
+      mockStopRepo.find.mockResolvedValue([stop1]);
+      mockPodRepo.findBy.mockResolvedValue([
+        { id: 'pod-1', stopId: 'stop-1', codCollected: 330000 } as ProofOfDelivery,
+      ]);
+
+      const result = await service.getShiftSummary(makeDriverJwt());
+
+      expect(result.deliveredOrdersCount).toBe(1);
+      expect(result.expectedCodAmount).toBe(330000);
+      expect(result.collectedCodAmount).toBe(330000);
+      expect(result.pendingCodAmount).toBe(330000);
     });
   });
 

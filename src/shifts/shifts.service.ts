@@ -1,11 +1,15 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository, DataSource } from 'typeorm';
 import { v4 as uuidv4 } from 'uuid';
@@ -13,14 +17,16 @@ import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { Route } from '../entities/route.entity';
 import { Stop } from '../entities/stop.entity';
-import { Order, OrderStatus } from '../entities/order.entity';
+import { CodSettlementStatus, Order, OrderStatus } from '../entities/order.entity';
 import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { Depot } from '../entities/depot.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
+import { PickupTask, PickupTaskStatus } from '../entities/pickup-task.entity';
 import { User } from '../entities/user.entity';
 import { OpenShiftDto } from './dto/open-shift.dto';
 import { CloseShiftDto } from './dto/close-shift.dto';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { getExpectedDriverCollectAmount, roundMoney } from '../common/utils/cod-accounting.util';
 
 /**
  * ShiftsService — driver shift lifecycle management and active route retrieval.
@@ -53,6 +59,14 @@ export class ShiftsService {
     @Optional()
     @InjectRepository(ProofOfDelivery)
     private readonly podRepo?: Repository<ProofOfDelivery>,
+
+    @Optional()
+    @InjectRepository(PickupTask)
+    private readonly pickupTaskRepo?: Repository<PickupTask>,
+
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
 
   // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -96,51 +110,85 @@ export class ShiftsService {
    * Idempotent: if an OPEN shift already exists, returns it with HTTP 200.
    */
   async openShift(dto: OpenShiftDto, user: JwtPayload) {
-    const driver = await this.resolveDriver(user);
+    const preDriver = await this.resolveDriver(user);
 
-    // Check for an already-open shift (idempotency)
-    const existingShift = await this.shiftRepo.findOne({
-      where: { driverId: driver.userId, status: ShiftStatus.OPEN },
+    const result = await this.dataSource.transaction(async (manager) => {
+      // Lock Driver row first (pessimistic_write) to serialize concurrent openShift calls
+      // and prevent creating 2 parallel OPEN shifts or clobbering a BUSY driver status.
+      const lockedDriver =
+        (await manager.findOne(Driver, {
+          where: { userId: preDriver.userId },
+          lock: { mode: 'pessimistic_write' },
+        })) ?? preDriver;
+
+      const existingShift = await manager.findOne(Shift, {
+        where: { driverId: preDriver.userId, status: ShiftStatus.OPEN },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      const isDriverBusy = lockedDriver.currentShiftStatus === String(DriverShiftStatus.BUSY);
+
+      if (existingShift) {
+        // NEVER downgrade a BUSY driver (actively delivering a route) back to ONLINE_READY
+        if (!isDriverBusy) {
+          await manager.update(
+            Driver,
+            { userId: preDriver.userId },
+            { currentShiftStatus: DriverShiftStatus.ONLINE_READY },
+          );
+        }
+
+        this.logger.log(
+          `Driver ${preDriver.userId} already has an open shift: ${existingShift.id}`,
+        );
+        return {
+          created: false,
+          shift: existingShift,
+        };
+      }
+
+      // Create new shift
+      const shift = this.shiftRepo.create({
+        driverId: preDriver.userId,
+        startTime: new Date(),
+        status: ShiftStatus.OPEN,
+        startingCashCod: dto.startingCash ?? 0,
+        currentLatitude: dto.latitude ?? null,
+        currentLongitude: dto.longitude ?? null,
+      });
+
+      const saved = await manager.save(Shift, shift);
+
+      // Update driver status → ONLINE_READY (unless already BUSY on an active route)
+      if (!isDriverBusy) {
+        await manager.update(
+          Driver,
+          { userId: preDriver.userId },
+          { currentShiftStatus: DriverShiftStatus.ONLINE_READY },
+        );
+      }
+
+      this.logger.log(`Driver ${preDriver.userId} opened shift ${saved.id}`);
+      return {
+        created: true,
+        shift: saved,
+      };
     });
 
-    if (existingShift) {
-      await this.driverRepo.update(
-        { userId: driver.userId },
-        { currentShiftStatus: DriverShiftStatus.ONLINE_READY },
-      );
+    await this.cacheManager?.del('dashboard_stats').catch(() => undefined);
 
-      this.logger.log(`Driver ${driver.userId} already has an open shift: ${existingShift.id}`);
+    if (!result.created) {
       return {
         success: true,
         message: 'Ca làm việc hiện đang mở (đã tồn tại)',
-        shift: this.formatShift(existingShift),
+        shift: this.formatShift(result.shift),
       };
     }
-
-    // Create new shift
-    const shift = this.shiftRepo.create({
-      driverId: driver.userId,
-      startTime: new Date(),
-      status: ShiftStatus.OPEN,
-      startingCashCod: dto.startingCash ?? 0,
-      currentLatitude: dto.latitude ?? null,
-      currentLongitude: dto.longitude ?? null,
-    });
-
-    const saved = await this.shiftRepo.save(shift);
-
-    // Update driver status → ONLINE_READY
-    await this.driverRepo.update(
-      { userId: driver.userId },
-      { currentShiftStatus: DriverShiftStatus.ONLINE_READY },
-    );
-
-    this.logger.log(`Driver ${driver.userId} opened shift ${saved.id}`);
 
     return {
       success: true,
       message: 'Ca làm việc đã mở thành công',
-      shift: this.formatShift(saved),
+      shift: this.formatShift(result.shift),
     };
   }
 
@@ -181,6 +229,87 @@ export class ShiftsService {
         throw new BadRequestException(
           `Ca làm việc đang ở trạng thái ${shift.status}, chỉ có thể đóng ca đang OPEN`,
         );
+      }
+
+      // 3b. Chặn đóng ca nếu tài xế đang giữ kiện hàng đã lấy chưa bàn giao về Hub (PICKED_UP)
+      if (this.pickupTaskRepo && typeof this.pickupTaskRepo.count === 'function') {
+        const heldPickupsCount = await this.pickupTaskRepo.count({
+          where: {
+            driverId: driver.userId,
+            status: PickupTaskStatus.PICKED_UP,
+          },
+        });
+        if (heldPickupsCount > 0) {
+          throw new ConflictException(
+            `Bạn đang giữ ${heldPickupsCount} kiện hàng đã lấy từ Shop chưa bàn giao về Hub (PICKED_UP). Vui lòng bàn giao về Hub trước khi kết thúc ca.`,
+          );
+        }
+      }
+
+      // 3c. Giải phóng các nhiệm vụ lấy hàng chưa lấy (ASSIGNED / PICKING_UP) về hàng chờ để điều phối gán tài xế khác
+      let releasedPickupsCount = 0;
+      const pendingPickupTasks =
+        typeof manager.find === 'function'
+          ? await manager.find(PickupTask, {
+              where: {
+                driverId: driver.userId,
+                status: In([PickupTaskStatus.ASSIGNED, PickupTaskStatus.PICKING_UP]),
+              },
+            })
+          : this.pickupTaskRepo && typeof this.pickupTaskRepo.find === 'function'
+            ? await this.pickupTaskRepo.find({
+                where: {
+                  driverId: driver.userId,
+                  status: In([PickupTaskStatus.ASSIGNED, PickupTaskStatus.PICKING_UP]),
+                },
+              })
+            : [];
+
+      if (pendingPickupTasks.length > 0) {
+        const now = new Date();
+        const taskIds = pendingPickupTasks.map((t) => t.id);
+        const orderIds = Array.from(
+          new Set(
+            pendingPickupTasks.map((t) => t.orderId).filter((id): id is string => Boolean(id)),
+          ),
+        );
+
+        await manager.update(
+          PickupTask,
+          { id: In(taskIds) },
+          {
+            status: PickupTaskStatus.CANCELLED,
+            activeOrderId: null,
+            failureReason: 'Tài xế đóng ca trước khi lấy hàng',
+            updatedAt: now,
+          },
+        );
+
+        if (orderIds.length > 0) {
+          await manager.update(
+            Order,
+            {
+              id: In(orderIds),
+              status: In([OrderStatus.PICKUP_ASSIGNED, OrderStatus.PICKING_UP]),
+            },
+            {
+              status: OrderStatus.CONFIRMED,
+              pickupDriverId: null,
+              updatedAt: now,
+            },
+          );
+
+          const pickupHistoryEntries = orderIds.map((orderId) => ({
+            id: uuidv4(),
+            orderId,
+            status: OrderStatus.CONFIRMED,
+            note: 'Tài xế đóng ca trước khi lấy hàng — hoàn đơn về hàng chờ điều phối lấy hàng',
+            createdAt: now,
+          }));
+          await manager.save(OrderStatusHistory, pickupHistoryEntries);
+        }
+
+        releasedPickupsCount = pendingPickupTasks.length;
       }
 
       // 4. Kiểm tra stops còn pending & hoàn đơn chưa giao về kho điều phối
@@ -262,6 +391,8 @@ export class ShiftsService {
           `(collected=${codCollected}, submitted=${codSubmitted}, diff=${codDifference})`,
       );
 
+      await this.cacheManager?.del('dashboard_stats').catch(() => undefined);
+
       return {
         success: true,
         message: 'Đã đóng ca thành công. Chờ thủ quỹ đối soát.',
@@ -270,6 +401,7 @@ export class ShiftsService {
           codCollected,
           codSubmitted,
           codDifference,
+          releasedPickupsCount,
           pendingStopsWarning:
             pendingStopsCount > 0 ? `Còn ${pendingStopsCount} điểm dừng chưa hoàn thành` : null,
         },
@@ -334,7 +466,7 @@ export class ShiftsService {
     const stops = await this.stopRepo.find({
       where: { routeId: route.id },
       order: { sequenceNo: 'ASC' },
-      relations: ['order'],
+      relations: ['order', 'order.customer'],
     });
 
     const stopIds = stops.map((s) => s.id);
@@ -409,7 +541,19 @@ export class ShiftsService {
                   longitude: Number(s.order.longitude),
                   weightKg: Number(s.order.weightKg),
                   volumeM3: Number(s.order.volumeM3),
+                  itemName: s.order.itemName ?? null,
+                  customer: s.order.customer ? { fullName: s.order.customer.fullName } : null,
                   codAmount: Number(s.order.codAmount),
+                  deliveryFee: Number(s.order.deliveryFee ?? 0),
+                  insuranceFee: Number(s.order.insuranceFee ?? 0),
+                  feePayer: s.order.feePayer ?? 'SENDER',
+                  driverCollectAmount:
+                    s.order.driverCollectAmount !== undefined &&
+                    s.order.driverCollectAmount !== null
+                      ? Number(s.order.driverCollectAmount)
+                      : Number(s.order.codAmount ?? 0),
+                  codSettlementStatus: s.order.codSettlementStatus ?? CodSettlementStatus.NONE,
+                  shortfallAmount: Number(s.order.shortfallAmount ?? 0),
                   status: s.order.status,
                   rescheduledDate,
                   failureReason,
@@ -426,7 +570,7 @@ export class ShiftsService {
 
   /**
    * Returns a summary dashboard for the authenticated driver.
-   * Used by mobile Frame 16: shift status card, order counters, COD balance.
+   * Used by mobile Frame 16: shift status card, order counters, and true POD/shift COD balance.
    */
   async getShiftSummary(user: JwtPayload) {
     const driver = await this.resolveDriver(user);
@@ -442,7 +586,10 @@ export class ShiftsService {
     let assignedOrdersCount = 0;
     let deliveredOrdersCount = 0;
     let failedOrdersCount = 0;
-    let pendingCodAmount = 0;
+    let expectedCodAmount = 0;
+    let collectedFromPods = 0;
+    let hasPodData = false;
+    let shortfallOrdersCount = 0;
 
     // Find the latest active route
     const activeStatuses = ['ASSIGNED', 'IN_PROGRESS', 'CONFIRMED', 'PLANNED'];
@@ -453,9 +600,26 @@ export class ShiftsService {
       .orderBy('route.created_at', 'DESC')
       .getOne();
 
+    // Inspect active route, or all routes linked to the OPEN shift if active route already completed
+    let routeIdsToInspect: string[] = [];
     if (route) {
+      routeIdsToInspect = [route.id];
+    } else if (activeShift && typeof this.routeRepo.find === 'function') {
+      const shiftRoutes = await this.routeRepo.find({
+        where: { shiftId: activeShift.id },
+        order: { createdAt: 'DESC' },
+      });
+      if (Array.isArray(shiftRoutes) && shiftRoutes.length > 0) {
+        routeIdsToInspect = shiftRoutes.map((r) => r.id);
+      }
+    }
+
+    if (routeIdsToInspect.length > 0) {
       const stops = await this.stopRepo.find({
-        where: { routeId: route.id },
+        where:
+          routeIdsToInspect.length === 1
+            ? { routeId: routeIdsToInspect[0] }
+            : { routeId: In(routeIdsToInspect) },
         relations: ['order'],
       });
 
@@ -471,11 +635,69 @@ export class ShiftsService {
           s.order?.status === OrderStatus.CANCELLED,
       ).length;
 
-      pendingCodAmount = deliveredStops.reduce(
-        (sum, s) => sum + (s.order ? Number(s.order.codAmount) : 0),
-        0,
+      expectedCodAmount = roundMoney(
+        deliveredStops.reduce(
+          (sum, s) => sum + (s.order ? getExpectedDriverCollectAmount(s.order) : 0),
+          0,
+        ),
       );
+
+      const deliveredStopIds = deliveredStops.map((s) => s.id);
+      let podMap = new Map<string, ProofOfDelivery>();
+      if (this.podRepo && deliveredStopIds.length > 0) {
+        const pods = await this.podRepo.findBy({ stopId: In(deliveredStopIds) });
+        if (Array.isArray(pods) && pods.length > 0) {
+          hasPodData = true;
+          podMap = new Map(pods.map((p) => [p.stopId, p]));
+        }
+      }
+
+      if (hasPodData) {
+        let podSum = 0;
+        for (const stop of deliveredStops) {
+          const expected = stop.order ? getExpectedDriverCollectAmount(stop.order) : 0;
+          const pod = podMap.get(stop.id);
+          const actual = pod ? roundMoney(Number(pod.codCollected || 0)) : 0;
+          podSum += actual;
+          if (
+            stop.order?.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW ||
+            (expected > 0 && actual < expected)
+          ) {
+            shortfallOrdersCount++;
+          }
+        }
+        collectedFromPods = roundMoney(podSum);
+      } else {
+        for (const stop of deliveredStops) {
+          if (stop.order?.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW) {
+            shortfallOrdersCount++;
+          }
+        }
+      }
     }
+
+    const shiftCodCollected = activeShift ? roundMoney(Number(activeShift.codCollected || 0)) : 0;
+    const submittedCodAmount = activeShift ? roundMoney(Number(activeShift.codSubmitted || 0)) : 0;
+
+    let collectedCodAmount: number;
+    if (hasPodData) {
+      collectedCodAmount =
+        activeShift && shiftCodCollected > collectedFromPods
+          ? shiftCodCollected
+          : collectedFromPods;
+    } else if (activeShift && shiftCodCollected > 0) {
+      collectedCodAmount = shiftCodCollected;
+    } else if (!this.podRepo) {
+      collectedCodAmount = expectedCodAmount;
+    } else {
+      collectedCodAmount = 0;
+    }
+
+    const discrepancyAmount = roundMoney(collectedCodAmount - submittedCodAmount);
+    const pendingCodAmount = roundMoney(Math.max(0, discrepancyAmount));
+    const podShortfallAmount = hasPodData
+      ? roundMoney(Math.max(0, expectedCodAmount - collectedFromPods))
+      : 0;
 
     return {
       shiftStatus: freshDriver?.currentShiftStatus ?? DriverShiftStatus.OFFLINE,
@@ -484,6 +706,12 @@ export class ShiftsService {
       deliveredOrdersCount,
       failedOrdersCount,
       pendingCodAmount,
+      expectedCodAmount,
+      collectedCodAmount,
+      submittedCodAmount,
+      discrepancyAmount,
+      podShortfallAmount,
+      shortfallOrdersCount,
     };
   }
 

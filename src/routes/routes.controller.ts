@@ -12,7 +12,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { RoutesService } from './routes.service';
-import type { ConfirmRoutesDto, QueryRoutesDto } from './routes.service';
+import { ConfirmRoutesDto, QueryRoutesDto } from './dto/confirm-routes.dto';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { UserRole } from '../entities/user.entity';
@@ -29,6 +29,7 @@ import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
  * POST /routes/confirm requires DISPATCHER or ADMIN role.
  */
 @Controller('routes')
+@Roles(UserRole.ADMIN, UserRole.DISPATCHER, UserRole.DRIVER)
 export class RoutesController {
   private readonly logger = new Logger(RoutesController.name);
 
@@ -128,8 +129,12 @@ export class RoutesController {
     @Param('id', new ParseUUIDPipe({ version: '4', optional: true })) id: string,
     @CurrentUser() user: JwtPayload,
   ) {
-    const route = (await this.routesService.findById(id)) as { driverId?: string };
-    if (user.role === UserRole.DRIVER && route && route.driverId !== user.sub) {
+    const route = (await this.routesService.findById(id)) as {
+      driverId?: string;
+      driver?: { userId?: string } | null;
+    };
+    const ownerDriverId = route?.driverId ?? route?.driver?.userId;
+    if (user.role === UserRole.DRIVER && route && ownerDriverId !== user.sub) {
       throw new ForbiddenException('Bạn không có quyền xem lộ trình này');
     }
     return route;

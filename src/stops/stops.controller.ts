@@ -21,6 +21,7 @@ import { UserRole } from '../entities/user.entity';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 
 @Controller('stops')
+@Roles(UserRole.DRIVER, UserRole.DISPATCHER, UserRole.ADMIN)
 export class StopsController {
   constructor(private readonly stopsService: StopsService) {}
 

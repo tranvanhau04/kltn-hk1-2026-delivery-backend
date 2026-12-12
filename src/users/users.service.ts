@@ -155,9 +155,12 @@ export class UsersService {
    * Create a new user account (Admin only).
    */
   async create(dto: CreateUserDto) {
-    const existingEmail = await this.userRepo.findOne({ where: { email: dto.email } });
-    if (existingEmail) {
-      throw new ConflictException('Email already in use');
+    const normalizedEmail = dto.email?.trim() ? dto.email.trim().toLowerCase() : null;
+    if (normalizedEmail) {
+      const existingEmail = await this.userRepo.findOne({ where: { email: normalizedEmail } });
+      if (existingEmail) {
+        throw new ConflictException('Email already in use');
+      }
     }
 
     const existingPhone = await this.userRepo.findOne({ where: { phone: dto.phone } });
@@ -171,7 +174,7 @@ export class UsersService {
     const user = this.userRepo.create({
       id: uuidv4(),
       fullName: dto.fullName,
-      email: dto.email,
+      email: normalizedEmail,
       phone: dto.phone,
       passwordHash,
       role: dto.role,
@@ -425,10 +428,14 @@ export class UsersService {
       );
     }
 
-    // Preload existing emails and phones from DB
+    // Preload existing emails and phones from DB (ignore null/empty emails from phone-only CUSTOMERs)
     const existingUsers = await this.userRepo.find({ select: ['email', 'phone'] });
-    const dbEmails = new Set(existingUsers.map((u) => (u.email || '').trim().toLowerCase()));
-    const dbPhones = new Set(existingUsers.map((u) => (u.phone || '').trim()));
+    const dbEmails = new Set(
+      existingUsers.map((u) => (u.email || '').trim().toLowerCase()).filter((e) => e.length > 0),
+    );
+    const dbPhones = new Set(
+      existingUsers.map((u) => (u.phone || '').trim()).filter((p) => p.length > 0),
+    );
 
     const seenEmails = new Map<string, number>();
     const seenPhones = new Map<string, number>();

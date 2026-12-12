@@ -1,7 +1,15 @@
-import { Injectable, BadRequestException, NotFoundException, Optional } from '@nestjs/common';
+import {
+  Injectable,
+  BadRequestException,
+  NotFoundException,
+  Inject,
+  Optional,
+} from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, In } from 'typeorm';
-import { Order, OrderStatus } from '../entities/order.entity';
+import { Repository, DataSource, In, EntityManager } from 'typeorm';
+import { CodSettlementStatus, FeePayer, Order, OrderStatus } from '../entities/order.entity';
 import { Shift, ShiftStatus } from '../entities/shift.entity';
 import { Driver, DriverShiftStatus } from '../entities/driver.entity';
 import { ReconcileShiftDto } from './dto/reconcile-shift.dto';
@@ -10,7 +18,21 @@ import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { S3Service } from '../s3/s3.service';
 import { ReportExporterFactory } from './exporters/report-exporter.factory';
 import * as ExcelJS from 'exceljs';
-import { startOfDay, endOfDay, startOfWeek, endOfWeek, startOfMonth, endOfMonth } from 'date-fns';
+import {
+  startOfDay,
+  endOfDay,
+  startOfWeek,
+  endOfWeek,
+  startOfMonth,
+  endOfMonth,
+  startOfYear,
+  endOfYear,
+} from 'date-fns';
+import {
+  computeFullReconciledAllocation,
+  getExpectedDriverCollectAmount,
+  roundMoney,
+} from '../common/utils/cod-accounting.util';
 
 @Injectable()
 export class ReportsService {
@@ -26,43 +48,161 @@ export class ReportsService {
     private readonly dataSource: DataSource,
     private readonly s3Service: S3Service,
     @Optional() exporterFactory?: ReportExporterFactory,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {
     this.exporterFactory = exporterFactory ?? new ReportExporterFactory();
   }
 
-  private getDateRange(period: 'week' | 'month' | 'custom', startDate?: string, endDate?: string) {
+  private async invalidateDashboardCache(): Promise<void> {
+    if (this.cacheManager) {
+      await this.cacheManager.del('dashboard_stats').catch(() => undefined);
+    }
+  }
+
+  private formatDateKey(date: Date): string {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  private formatDayMonth(date: Date): string {
+    const d = String(date.getDate()).padStart(2, '0');
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    return `${d}/${m}`;
+  }
+
+  private parseLocalDate(raw: string): Date {
+    const trimmed = raw.trim();
+    const ymdMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+    if (ymdMatch) {
+      return new Date(Number(ymdMatch[1]), Number(ymdMatch[2]) - 1, Number(ymdMatch[3]));
+    }
+    return new Date(trimmed);
+  }
+
+  private toLocalDayStart(raw: string): Date {
+    const d = this.parseLocalDate(raw);
+    d.setHours(0, 0, 0, 0);
+    return d;
+  }
+
+  private toLocalDayEnd(raw: string): Date {
+    const d = this.parseLocalDate(raw);
+    d.setHours(23, 59, 59, 999);
+    return d;
+  }
+
+  private resolveCustomDateBounds(startDate: string, endDate: string): { start: Date; end: Date } {
+    const parsedStart = this.parseLocalDate(startDate);
+    const parsedEnd = this.parseLocalDate(endDate);
+    if (isNaN(parsedStart.getTime()) || isNaN(parsedEnd.getTime())) {
+      throw new BadRequestException('Khoảng thời gian chọn không hợp lệ (định dạng YYYY-MM-DD)');
+    }
+    const start = startOfDay(parsedStart);
+    const end = endOfDay(parsedEnd);
+    if (start > end) {
+      throw new BadRequestException('Ngày bắt đầu không được lớn hơn ngày kết thúc');
+    }
+    return { start, end };
+  }
+
+  private buildMonthlyBuckets(start: Date, end: Date): Array<{ key: string; label: string }> {
+    const buckets: Array<{ key: string; label: string }> = [];
+    const cursor = new Date(start.getFullYear(), start.getMonth(), 1);
+    const endMonth = new Date(end.getFullYear(), end.getMonth(), 1);
+    const spansMultipleYears = start.getFullYear() !== end.getFullYear();
+
+    while (cursor <= endMonth) {
+      const year = cursor.getFullYear();
+      const month = cursor.getMonth() + 1;
+      const key = `${year}-${String(month).padStart(2, '0')}`;
+      const label = spansMultipleYears ? `Tháng ${month}/${year}` : `Tháng ${month}`;
+      buckets.push({ key, label });
+      cursor.setMonth(cursor.getMonth() + 1);
+    }
+
+    return buckets;
+  }
+
+  private buildQuarterBuckets(): Array<{ quarter: number; label: string }> {
+    return [
+      { quarter: 1, label: 'Quý 1' },
+      { quarter: 2, label: 'Quý 2' },
+      { quarter: 3, label: 'Quý 3' },
+      { quarter: 4, label: 'Quý 4' },
+    ];
+  }
+
+  private getDateRange(
+    period: 'week' | 'month' | 'quarter' | 'custom',
+    startDate?: string,
+    endDate?: string,
+  ) {
     const now = new Date();
     let start: Date;
     let end: Date;
 
     if (period === 'custom' && startDate && endDate) {
-      start = startOfDay(new Date(startDate));
-      end = endOfDay(new Date(endDate));
+      return this.resolveCustomDateBounds(startDate, endDate);
+    } else if (period === 'quarter') {
+      // Full current year grouped into Quý 1, Quý 2, Quý 3, Quý 4
+      start = startOfYear(now);
+      end = endOfYear(now);
     } else if (period === 'month') {
       start = startOfMonth(now);
       end = endOfMonth(now);
     } else {
-      // week
-      start = startOfWeek(now, { weekStartsOn: 1 }); // Monday
+      // week (Mon..Sun of current week)
+      start = startOfWeek(now, { weekStartsOn: 1 });
       end = endOfWeek(now, { weekStartsOn: 1 });
     }
     return { start, end };
   }
 
   async getDashboardStats() {
+    // Delivery success rate denominator uses only terminal delivery outcomes (exclude in-flight NEW/ASSIGNED/IN_TRANSIT/RESCHEDULED)
+    const lastMileStatuses = [
+      OrderStatus.DELIVERED,
+      OrderStatus.FAILED,
+      OrderStatus.RETURNING,
+      OrderStatus.RETURNED,
+    ];
+    const failedLikeStatuses = [OrderStatus.FAILED, OrderStatus.RETURNING, OrderStatus.RETURNED];
+    const excludedCodStatuses = [
+      OrderStatus.CANCELLED,
+      OrderStatus.FAILED,
+      OrderStatus.RETURNING,
+      OrderStatus.RETURNED,
+    ];
+
     // Run 3 lightweight parallel SQL aggregations instead of 5 sequential round-trips + full-table RAM scan
     const [orderKpiRow, activeDrivers, dayAggRows] = await Promise.all([
       this.orderRepo
         .createQueryBuilder('o')
         .select('COUNT(o.id)', 'totalOrders')
         .addSelect(
+          `COALESCE(SUM(CASE WHEN o.status IN (:...lastMileStatuses) THEN 1 ELSE 0 END), 0)`,
+          'lastMileOrders',
+        )
+        .addSelect(
           `COALESCE(SUM(CASE WHEN o.status = :deliveredStatus THEN 1 ELSE 0 END), 0)`,
           'deliveredCount',
         )
-        .addSelect('COALESCE(SUM(o.codAmount), 0)', 'totalCOD')
-        .setParameter('deliveredStatus', OrderStatus.DELIVERED)
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN o.status NOT IN (:...excludedCodStatuses) THEN o.codAmount ELSE 0 END), 0)`,
+          'totalCOD',
+        )
+        .setParameters({
+          lastMileStatuses,
+          deliveredStatus: OrderStatus.DELIVERED,
+          excludedCodStatuses,
+        })
         .getRawOne<{
           totalOrders?: string | number;
+          lastMileOrders?: string | number;
           deliveredCount?: string | number;
           totalCOD?: string | number;
         }>(),
@@ -79,12 +219,12 @@ export class ReportsService {
           'delivered',
         )
         .addSelect(
-          `COALESCE(SUM(CASE WHEN o.status = :failedStatus THEN 1 ELSE 0 END), 0)`,
+          `COALESCE(SUM(CASE WHEN o.status IN (:...failedLikeStatuses) THEN 1 ELSE 0 END), 0)`,
           'failed',
         )
         .setParameters({
           deliveredStatus: OrderStatus.DELIVERED,
-          failedStatus: OrderStatus.FAILED,
+          failedLikeStatuses,
         })
         .groupBy('DAYOFWEEK(o.created_at)')
         .getRawMany<{
@@ -98,8 +238,12 @@ export class ReportsService {
     const totalOrders = Number(orderKpiRow?.totalOrders) || 0;
     const deliveredCount = Number(orderKpiRow?.deliveredCount) || 0;
     const totalCOD = Number(orderKpiRow?.totalCOD) || 0;
+    const rateDenominator =
+      orderKpiRow?.lastMileOrders !== undefined && orderKpiRow?.lastMileOrders !== null
+        ? Number(orderKpiRow.lastMileOrders) || 0
+        : totalOrders;
     const successRate =
-      totalOrders > 0 ? Number(((deliveredCount / totalOrders) * 100).toFixed(1)) : 0;
+      rateDenominator > 0 ? Number(((deliveredCount / rateDenominator) * 100).toFixed(1)) : 0;
 
     // MySQL DAYOFWEEK returns 1 = Sunday ('CN'), 2 = Monday ('T2'), ..., 7 = Saturday ('T7')
     const daysOfWeek = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
@@ -139,26 +283,40 @@ export class ReportsService {
     };
   }
 
-  async getKpis(period: 'week' | 'month' | 'custom', startDate?: string, endDate?: string) {
+  async getKpis(
+    period: 'week' | 'month' | 'quarter' | 'custom',
+    startDate?: string,
+    endDate?: string,
+  ) {
     const { start, end } = this.getDateRange(period, startDate, endDate);
+    const lastMileStatuses = [
+      OrderStatus.DELIVERED,
+      OrderStatus.FAILED,
+      OrderStatus.RETURNING,
+      OrderStatus.RETURNED,
+    ];
+    const failedLikeStatuses = [OrderStatus.FAILED, OrderStatus.RETURNING, OrderStatus.RETURNED];
 
     // 1. Core KPI Aggregations using Native SQL
     const kpiRow = await this.orderRepo
       .createQueryBuilder('o')
       .select([
         'COUNT(o.id) AS totalOrders',
+        `SUM(CASE WHEN o.status IN (:...lastMileStatuses) THEN 1 ELSE 0 END) AS lastMileOrders`,
         `SUM(CASE WHEN o.status = :deliveredStatus THEN 1 ELSE 0 END) AS successOrders`,
-        `SUM(CASE WHEN o.status = :failedStatus THEN 1 ELSE 0 END) AS failedOrders`,
+        `SUM(CASE WHEN o.status IN (:...failedLikeStatuses) THEN 1 ELSE 0 END) AS failedOrders`,
         `COALESCE(SUM(CASE WHEN o.status = :deliveredStatus THEN o.cod_amount ELSE 0 END), 0) AS totalCodCollected`,
       ])
       .where('o.created_at >= :start AND o.created_at <= :end', {
         start,
         end,
+        lastMileStatuses,
         deliveredStatus: OrderStatus.DELIVERED,
-        failedStatus: OrderStatus.FAILED,
+        failedLikeStatuses,
       })
       .getRawOne<{
         totalOrders?: string | number;
+        lastMileOrders?: string | number;
         successOrders?: string | number;
         failedOrders?: string | number;
         totalCodCollected?: string | number;
@@ -167,36 +325,118 @@ export class ReportsService {
     const totalOrders = Number(kpiRow?.totalOrders || 0);
     const successOrders = Number(kpiRow?.successOrders || 0);
     const failedOrders = Number(kpiRow?.failedOrders || 0);
+    const rateDenominator =
+      kpiRow?.lastMileOrders !== undefined && kpiRow?.lastMileOrders !== null
+        ? Number(kpiRow.lastMileOrders || 0)
+        : totalOrders;
     const successRate =
-      totalOrders > 0 ? Number(((successOrders / totalOrders) * 100).toFixed(1)) : 0;
+      rateDenominator > 0 ? Number(((successOrders / rateDenominator) * 100).toFixed(1)) : 0;
     const totalCodCollected = Number(kpiRow?.totalCodCollected || 0);
 
-    // 2. Weekly Order Trends using Native SQL Aggregation
-    // WEEKDAY in MySQL: 0 = Mon, 1 = Tue, 2 = Wed, 3 = Thu, 4 = Fri, 5 = Sat, 6 = Sun
-    const trendRows = await this.orderRepo
-      .createQueryBuilder('o')
-      .select(['WEEKDAY(o.created_at) AS weekday', 'COUNT(o.id) AS count'])
-      .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
-      .groupBy('WEEKDAY(o.created_at)')
-      .getRawMany<{ weekday: string | number; count: string | number }>();
+    // 2. Order Trends adapted to selected period:
+    //    - week (7d): T2..CN (weekday buckets)
+    //    - month (30d): every day of current month (dd/MM) — identical to Revenue chart
+    //    - quarter (90d): Quý 1, Quý 2, Quý 3, Quý 4 of current year
+    const spanDays = Math.max(
+      1,
+      Math.floor((end.getTime() - start.getTime()) / (24 * 60 * 60 * 1000)) + 1,
+    );
+    let weeklyOrderTrends: Array<{ label: string; count: number }>;
 
-    const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
-    const trendsMap = new Map<number, number>();
-    for (let i = 0; i < 7; i++) {
-      trendsMap.set(i, 0);
-    }
+    if (period === 'week') {
+      // WEEKDAY in MySQL: 0 = Mon, 1 = Tue, 2 = Wed, 3 = Thu, 4 = Fri, 5 = Sat, 6 = Sun
+      const trendRows = await this.orderRepo
+        .createQueryBuilder('o')
+        .select(['WEEKDAY(o.created_at) AS weekday', 'COUNT(o.id) AS count'])
+        .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
+        .groupBy('WEEKDAY(o.created_at)')
+        .getRawMany<{ weekday: string | number; count: string | number }>();
 
-    trendRows.forEach((row) => {
-      const w = Number(row.weekday);
-      if (!isNaN(w) && w >= 0 && w <= 6) {
-        trendsMap.set(w, Number(row.count) || 0);
+      const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+      const trendsMap = new Map<number, number>();
+      for (let i = 0; i < 7; i++) {
+        trendsMap.set(i, 0);
       }
-    });
 
-    const weeklyOrderTrends = dayLabels.map((label, index) => ({
-      label,
-      count: trendsMap.get(index) ?? 0,
-    }));
+      trendRows.forEach((row) => {
+        const w = Number(row.weekday);
+        if (!isNaN(w) && w >= 0 && w <= 6) {
+          trendsMap.set(w, Number(row.count) || 0);
+        }
+      });
+
+      weeklyOrderTrends = dayLabels.map((label, index) => ({
+        label,
+        count: trendsMap.get(index) ?? 0,
+      }));
+    } else if (period === 'month' || (period !== 'quarter' && spanDays <= 31)) {
+      const periodOrders = await this.orderRepo
+        .createQueryBuilder('o')
+        .select(['o.id', 'o.createdAt'])
+        .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
+        .getMany();
+
+      const dailyCountMap = new Map<string, number>();
+      for (const o of periodOrders) {
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const key = this.formatDateKey(d);
+        dailyCountMap.set(key, (dailyCountMap.get(key) ?? 0) + 1);
+      }
+
+      weeklyOrderTrends = [];
+      const cursor = startOfDay(new Date(start));
+      const endBound = endOfDay(new Date(end));
+      while (cursor <= endBound) {
+        const key = this.formatDateKey(cursor);
+        weeklyOrderTrends.push({
+          label: this.formatDayMonth(cursor),
+          count: dailyCountMap.get(key) ?? 0,
+        });
+        cursor.setDate(cursor.getDate() + 1);
+      }
+    } else if (period === 'custom') {
+      // Custom range > 31 days: group by calendar month (Tháng M or Tháng M/YYYY)
+      const periodOrders = await this.orderRepo
+        .createQueryBuilder('o')
+        .select(['o.id', 'o.createdAt'])
+        .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
+        .getMany();
+
+      const monthCountMap = new Map<string, number>();
+      for (const o of periodOrders) {
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        monthCountMap.set(key, (monthCountMap.get(key) ?? 0) + 1);
+      }
+
+      weeklyOrderTrends = this.buildMonthlyBuckets(start, end).map((b) => ({
+        label: b.label,
+        count: monthCountMap.get(b.key) ?? 0,
+      }));
+    } else {
+      const periodOrders = await this.orderRepo
+        .createQueryBuilder('o')
+        .select(['o.id', 'o.createdAt'])
+        .where('o.created_at >= :start AND o.created_at <= :end', { start, end })
+        .getMany();
+
+      const quarterCountMap = new Map<number, number>([
+        [1, 0],
+        [2, 0],
+        [3, 0],
+        [4, 0],
+      ]);
+      for (const o of periodOrders) {
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const q = Math.floor(d.getMonth() / 3) + 1;
+        quarterCountMap.set(q, (quarterCountMap.get(q) ?? 0) + 1);
+      }
+
+      weeklyOrderTrends = this.buildQuarterBuckets().map((b) => ({
+        label: b.label,
+        count: quarterCountMap.get(b.quarter) ?? 0,
+      }));
+    }
 
     // 3. Shift Reconciliation Overview - Joined with users for real driver name
     const shiftsQuery = this.shiftRepo
@@ -221,6 +461,7 @@ export class ReportsService {
 
       return {
         shiftId: shift.id,
+        status: shift.status,
         driverName: realDriverName,
         licensePlate: shift.driver?.licensePlate || 'N/A',
         startTime: shift.startTime,
@@ -245,12 +486,134 @@ export class ReportsService {
   }
 
   /**
-   * Reconcile shift with pessimistic write lock and transaction
-   * Guarantees atomicity and prevents concurrent reconciliation race conditions
+   * Loads delivered stops + POD cod_collected for the given shifts and locks their orders
+   * in deterministic ORDER BY id ASC order (Canonical Lock Order: shifts -> orders).
+   */
+  private async loadShiftOrdersAndPodsWithLock(
+    manager: EntityManager,
+    shiftIds: string[],
+  ): Promise<
+    Map<
+      string,
+      {
+        orders: Order[];
+        podCodByOrderId: Map<string, number>;
+        hasLinkedPods: boolean;
+        podCodTotal: number;
+      }
+    >
+  > {
+    const result = new Map<
+      string,
+      {
+        orders: Order[];
+        podCodByOrderId: Map<string, number>;
+        hasLinkedPods: boolean;
+        podCodTotal: number;
+      }
+    >();
+
+    for (const id of shiftIds) {
+      result.set(id, {
+        orders: [],
+        podCodByOrderId: new Map<string, number>(),
+        hasLinkedPods: false,
+        podCodTotal: 0,
+      });
+    }
+
+    if (shiftIds.length === 0 || typeof manager.query !== 'function') {
+      return result;
+    }
+
+    const placeholders = shiftIds.map(() => '?').join(', ');
+    const rows = await manager.query<
+      Array<{
+        shift_id: string;
+        order_id: string;
+        pod_cod_collected: string | number | null;
+      }>
+    >(
+      `SELECT
+         r.shift_id AS shift_id,
+         s.order_id AS order_id,
+         p.cod_collected AS pod_cod_collected
+       FROM routes r
+       INNER JOIN stops s ON s.route_id = r.id
+       LEFT JOIN proof_of_deliveries p ON p.stop_id = s.id
+       WHERE r.shift_id IN (${placeholders})
+         AND s.status = 'COMPLETED'`,
+      shiftIds,
+    );
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return result;
+    }
+
+    const orderIdsByShift = new Map<string, Set<string>>();
+    const allOrderIds = new Set<string>();
+
+    for (const row of rows) {
+      if (!row?.shift_id || !row?.order_id) continue;
+      const entry = result.get(row.shift_id);
+      if (!entry) continue;
+      entry.hasLinkedPods = true;
+      const podCollected = roundMoney(Number(row.pod_cod_collected || 0));
+      entry.podCodByOrderId.set(row.order_id, podCollected);
+
+      if (!orderIdsByShift.has(row.shift_id)) {
+        orderIdsByShift.set(row.shift_id, new Set<string>());
+      }
+      orderIdsByShift.get(row.shift_id)!.add(row.order_id);
+      allOrderIds.add(row.order_id);
+    }
+
+    const sortedOrderIds = Array.from(allOrderIds).sort();
+    if (sortedOrderIds.length === 0) {
+      return result;
+    }
+
+    const lockedOrders = await manager.find(Order, {
+      where: { id: In(sortedOrderIds) },
+      order: { id: 'ASC' },
+      lock: { mode: 'pessimistic_write' },
+    });
+
+    const orderById = new Map(lockedOrders.map((o) => [o.id, o]));
+
+    for (const [shiftId, orderIdSet] of orderIdsByShift.entries()) {
+      const entry = result.get(shiftId);
+      if (!entry) continue;
+      let totalPodCod = 0;
+      const sortedIds = Array.from(orderIdSet).sort();
+      for (const orderId of sortedIds) {
+        const order = orderById.get(orderId);
+        if (order && order.status === OrderStatus.DELIVERED) {
+          entry.orders.push(order);
+          totalPodCod += entry.podCodByOrderId.get(orderId) ?? 0;
+        }
+      }
+      entry.podCodTotal = roundMoney(totalPodCod);
+    }
+
+    return result;
+  }
+
+  /**
+   * Reconcile shift with pessimistic write lock and transaction (Canonical Lock Order: shifts -> orders).
+   * - Never overwrites cod_submitted with cod_collected.
+   * - Does NOT close shift as cleanly reconciled when submittedAmount != actualCodCollected.
+   * - Only promotes eligible full-POD orders to RECONCILED_AT_HUB when shift cash matches 100%.
+   * - Preserves SHORTFALL_PENDING_REVIEW orders for Milestone 5.2 Shortfall Review.
    */
   async reconcileShift(shiftId: string, dto: ReconcileShiftDto, user: JwtPayload) {
+    const submittedAmount = roundMoney(Number(dto.submittedAmount));
+    if (isNaN(submittedAmount) || submittedAmount < 0) {
+      throw new BadRequestException('Số tiền thực nộp không hợp lệ (phải >= 0)');
+    }
+
     return this.dataSource.transaction(async (manager) => {
-      // 1. Fetch shift with pessimistic locking to avoid concurrency anomalies
+      // 1. Lock shift first (Canonical Lock Order: shifts -> orders)
       const shift = await manager.findOne(Shift, {
         where: { id: shiftId },
         relations: ['driver'],
@@ -269,15 +632,89 @@ export class ReportsService {
         throw new BadRequestException('Ca làm việc này đã được đối soát trước đó');
       }
 
-      // 2. Update shift reconciliation info
-      shift.codSubmitted = dto.submittedAmount;
-      shift.reconciledBy = user.sub;
-      shift.reconciledAt = new Date();
-      shift.status = ShiftStatus.CLOSED;
+      // 2. Lock delivered orders belonging to this shift (ORDER BY id ASC) and read true POD COD
+      const shiftOrdersMap = await this.loadShiftOrdersAndPodsWithLock(manager, [shift.id]);
+      const shiftOrderData = shiftOrdersMap.get(shift.id)!;
 
+      const actualCodCollected = shiftOrderData.hasLinkedPods
+        ? shiftOrderData.podCodTotal
+        : roundMoney(Number(shift.codCollected || 0));
+
+      // Keep actual submitted amount intact — NEVER overwrite codSubmitted to match codCollected
+      shift.codSubmitted = submittedAmount;
+
+      const discrepancy = roundMoney(actualCodCollected - submittedAmount);
+      const now = new Date();
+      const reconciledOrderIds: string[] = [];
+      const shortfallOrderIds: string[] = [];
+      const ordersToSave: Order[] = [];
+
+      // 3. Discrepancy branch: do NOT close shift cleanly and do NOT mark orders RECONCILED_AT_HUB
+      if (discrepancy !== 0) {
+        shift.status = ShiftStatus.PENDING_SETTLEMENT;
+        shift.reconciledBy = null;
+        shift.reconciledAt = null;
+        await manager.save(Shift, shift);
+
+        if (
+          shift.driver &&
+          (shift.driver.currentShiftStatus as unknown as DriverShiftStatus) !==
+            DriverShiftStatus.OFFLINE
+        ) {
+          shift.driver.currentShiftStatus = DriverShiftStatus.OFFLINE;
+          await manager.save(Driver, shift.driver);
+        }
+
+        if (discrepancy > 0) {
+          // Shift Cash Shortfall: freeze all COLLECTED_BY_DRIVER orders of this shift to SHORTFALL_PENDING_REVIEW
+          for (const order of shiftOrderData.orders) {
+            if (order.codSettlementStatus === CodSettlementStatus.COLLECTED_BY_DRIVER) {
+              order.codSettlementStatus = CodSettlementStatus.SHORTFALL_PENDING_REVIEW;
+              order.settledShopCodAmount = null;
+              order.platformFeeCollected = null;
+              order.updatedAt = now;
+              ordersToSave.push(order);
+              shortfallOrderIds.push(order.id);
+            } else if (order.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW) {
+              shortfallOrderIds.push(order.id);
+            }
+          }
+          if (ordersToSave.length > 0) {
+            await manager.save(Order, ordersToSave);
+          }
+        } else {
+          for (const order of shiftOrderData.orders) {
+            if (order.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW) {
+              shortfallOrderIds.push(order.id);
+            }
+          }
+        }
+
+        const discrepancyMsg =
+          discrepancy > 0
+            ? `Thiếu ${discrepancy.toLocaleString('vi-VN')} VNĐ`
+            : `Dư ${Math.abs(discrepancy).toLocaleString('vi-VN')} VNĐ`;
+
+        return {
+          success: true,
+          reconciled: false,
+          hasDiscrepancy: true,
+          codCollected: actualCodCollected,
+          codSubmitted: submittedAmount,
+          discrepancy,
+          reconciledOrderIds,
+          shortfallOrderIds,
+          message: `Ghi nhận chênh lệch đối soát COD (${discrepancyMsg}) — ca giữ trạng thái PENDING_SETTLEMENT chờ xử lý`,
+          shift,
+        };
+      }
+
+      // 4. Matched branch (discrepancy === 0): close shift and promote ONLY eligible full-POD orders
+      shift.reconciledBy = user.sub;
+      shift.reconciledAt = now;
+      shift.status = ShiftStatus.CLOSED;
       await manager.save(Shift, shift);
 
-      // 3. Atomically update Driver status to OFFLINE if not already
       if (
         shift.driver &&
         (shift.driver.currentShiftStatus as unknown as DriverShiftStatus) !==
@@ -287,19 +724,78 @@ export class ReportsService {
         await manager.save(Driver, shift.driver);
       }
 
-      const discrepancy = Number(shift.codCollected) - dto.submittedAmount;
-      let discrepancyMsg = '';
-      if (discrepancy > 0) {
-        discrepancyMsg = ` (Thiếu ${discrepancy.toLocaleString('vi-VN')} VNĐ)`;
-      } else if (discrepancy < 0) {
-        discrepancyMsg = ` (Dư ${Math.abs(discrepancy).toLocaleString('vi-VN')} VNĐ)`;
-      } else {
-        discrepancyMsg = ' (Khớp 100%)';
+      for (const order of shiftOrderData.orders) {
+        const expectedCollect = getExpectedDriverCollectAmount(order);
+        const podCollected = shiftOrderData.podCodByOrderId.get(order.id) ?? 0;
+
+        if (expectedCollect <= 0) {
+          continue;
+        }
+
+        const podShortfall = roundMoney(Math.max(0, expectedCollect - podCollected));
+        const hasPodShortfall =
+          podShortfall > 0 ||
+          (order.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW &&
+            roundMoney(Number(order.shortfallAmount || 0)) > 0);
+
+        if (hasPodShortfall) {
+          // POD Shortfall stays frozen in SHORTFALL_PENDING_REVIEW for Milestone 5.2 review
+          if (
+            order.codSettlementStatus !== CodSettlementStatus.SHORTFALL_PENDING_REVIEW ||
+            roundMoney(Number(order.shortfallAmount || 0)) !== podShortfall ||
+            order.settledShopCodAmount !== null ||
+            order.platformFeeCollected !== null
+          ) {
+            order.codSettlementStatus = CodSettlementStatus.SHORTFALL_PENDING_REVIEW;
+            order.shortfallAmount = podShortfall;
+            order.settledShopCodAmount = null;
+            order.platformFeeCollected = null;
+            order.updatedAt = now;
+            ordersToSave.push(order);
+          }
+          shortfallOrderIds.push(order.id);
+          continue;
+        }
+
+        // Eligible full-POD order (including orders previously frozen only by shift shortfall, now paid in full)
+        if (
+          order.codSettlementStatus === CodSettlementStatus.COLLECTED_BY_DRIVER ||
+          (order.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW &&
+            roundMoney(Number(order.shortfallAmount || 0)) === 0)
+        ) {
+          const allocation = computeFullReconciledAllocation(order);
+          order.codSettlementStatus = CodSettlementStatus.RECONCILED_AT_HUB;
+          order.shortfallAmount = 0;
+          order.settledShopCodAmount = allocation.settledShopCodAmount;
+          order.platformFeeCollected = allocation.platformFeeCollected;
+          order.updatedAt = now;
+          ordersToSave.push(order);
+          reconciledOrderIds.push(order.id);
+        }
       }
+
+      if (ordersToSave.length > 0) {
+        await manager.save(Order, ordersToSave);
+      }
+
+      await this.invalidateDashboardCache();
+
+      const message =
+        shortfallOrderIds.length > 0
+          ? `Duyệt đối soát COD thành công (Khớp 100%) — ${shortfallOrderIds.length} đơn thu thiếu POD giữ trạng thái SHORTFALL_PENDING_REVIEW`
+          : 'Duyệt đối soát COD thành công (Khớp 100%)';
 
       return {
         success: true,
-        message: `Duyệt đối soát COD thành công${discrepancyMsg}`,
+        reconciled: true,
+        hasDiscrepancy: false,
+        hasPodShortfall: shortfallOrderIds.length > 0,
+        codCollected: actualCodCollected,
+        codSubmitted: submittedAmount,
+        discrepancy: 0,
+        reconciledOrderIds,
+        shortfallOrderIds,
+        message,
         shift,
       };
     });
@@ -357,6 +853,12 @@ export class ReportsService {
       receiverPhone: string;
       deliveryAddress: string;
       codAmount: number;
+      deliveryFee: number;
+      insuranceFee: number;
+      feePayer: FeePayer;
+      driverCollectAmount: number;
+      codSettlementStatus: CodSettlementStatus | string;
+      shortfallAmount: number;
       pod: {
         photoUrl: string | null;
         codCollected: number;
@@ -382,6 +884,12 @@ export class ReportsService {
           receiver_phone: string;
           delivery_address: string;
           cod_amount: number;
+          delivery_fee?: number | null;
+          insurance_fee?: number | null;
+          fee_payer?: string | null;
+          driver_collect_amount?: number | null;
+          cod_settlement_status?: string | null;
+          shortfall_amount?: number | null;
           pod_id: string | null;
           pod_photo_url: string | null;
           pod_cod_collected: number | null;
@@ -400,6 +908,12 @@ export class ReportsService {
            o.receiver_phone,
            o.delivery_address,
            COALESCE(o.cod_amount, 0) AS cod_amount,
+           COALESCE(o.delivery_fee, 0) AS delivery_fee,
+           COALESCE(o.insurance_fee, 0) AS insurance_fee,
+           COALESCE(o.fee_payer, 'SENDER') AS fee_payer,
+           o.driver_collect_amount AS driver_collect_amount,
+           COALESCE(o.cod_settlement_status, 'NONE') AS cod_settlement_status,
+           COALESCE(o.shortfall_amount, 0) AS shortfall_amount,
            p.id AS pod_id,
            p.photo_url AS pod_photo_url,
            p.cod_collected AS pod_cod_collected,
@@ -424,6 +938,21 @@ export class ReportsService {
           ? await this.s3Service.getPresignedUrl(row.pod_photo_url)
           : null;
 
+        const feePayer = (row.fee_payer as FeePayer) || FeePayer.SENDER;
+        const codAmount = roundMoney(Number(row.cod_amount || 0));
+        const deliveryFee = roundMoney(Number(row.delivery_fee || 0));
+        const insuranceFee = roundMoney(Number(row.insurance_fee || 0));
+        const driverCollectAmount = getExpectedDriverCollectAmount({
+          codAmount,
+          deliveryFee,
+          insuranceFee,
+          feePayer,
+          driverCollectAmount:
+            row.driver_collect_amount !== undefined && row.driver_collect_amount !== null
+              ? Number(row.driver_collect_amount)
+              : (undefined as unknown as number),
+        });
+
         stopsDetail.push({
           stopId: row.stop_id,
           sequenceNo: row.sequence_no,
@@ -434,7 +963,14 @@ export class ReportsService {
           receiverName: row.receiver_name,
           receiverPhone: row.receiver_phone,
           deliveryAddress: row.delivery_address,
-          codAmount: Number(row.cod_amount || 0),
+          codAmount,
+          deliveryFee,
+          insuranceFee,
+          feePayer,
+          driverCollectAmount,
+          codSettlementStatus:
+            (row.cod_settlement_status as CodSettlementStatus) || CodSettlementStatus.NONE,
+          shortfallAmount: roundMoney(Number(row.shortfall_amount || 0)),
           pod: row.pod_id
             ? {
                 photoUrl: presignedPhotoUrl,
@@ -494,14 +1030,21 @@ export class ReportsService {
 
   /**
    * POST /reports/shifts/bulk-reconcile
-   * Duyệt đối soát COD hàng loạt cho nhiều ca cùng lúc
+   * Duyệt đối soát COD hàng loạt cho nhiều ca cùng lúc (all-or-nothing).
+   * - TUYỆT ĐỐI KHÔNG tự ghi đè codSubmitted = codCollected.
+   * - Chặn toàn bộ batch nếu có bất kỳ ca nào chênh lệch tiền nộp (codSubmitted != actualCodCollected)
+   *   hoặc có đơn hàng thu thiếu POD / SHORTFALL_PENDING_REVIEW.
+   * - Chỉ khi tất cả ca hợp lệ và khớp 100%, đóng ca và chuyển đơn đủ điều kiện sang RECONCILED_AT_HUB.
    */
   async bulkReconcileShifts(dto: BulkReconcileShiftsDto, user: JwtPayload) {
+    const sortedShiftIds = Array.from(new Set(dto.shiftIds)).sort();
+
     return this.dataSource.transaction(async (manager) => {
-      // 1. Lấy tất cả shifts với pessimistic write lock
+      // 1. Lock shifts in deterministic ORDER BY id ASC order (Canonical Lock Order: shifts -> orders)
       const shifts = await manager.find(Shift, {
-        where: { id: In(dto.shiftIds) },
+        where: { id: In(sortedShiftIds) },
         relations: ['driver'],
+        order: { id: 'ASC' },
         lock: { mode: 'pessimistic_write' },
       });
 
@@ -514,31 +1057,100 @@ export class ReportsService {
       }
 
       // 2. Lọc bỏ các ca đã đối soát rồi
-      const pendingShifts = shifts.filter((s) => s.reconciledAt === null);
+      const pendingShifts = shifts.filter(
+        (s) => s.reconciledAt === null && s.status === ShiftStatus.PENDING_SETTLEMENT,
+      );
 
       if (pendingShifts.length === 0) {
         throw new BadRequestException('Tất cả ca đã được đối soát trước đó');
       }
 
-      const reconciledShiftIds: string[] = [];
+      // 3. Load & lock all delivered orders of pending shifts (ORDER BY id ASC) BEFORE any mutation
+      const pendingShiftIds = pendingShifts.map((s) => s.id);
+      const shiftOrdersMap = await this.loadShiftOrdersAndPodsWithLock(manager, pendingShiftIds);
+
+      // 4. Validate ALL pending shifts strictly — NEVER overwrite codSubmitted
+      const blockedReasons: string[] = [];
+      const ordersToReconcile: Order[] = [];
       const now = new Date();
 
-      // 3. Cập nhật từng ca chờ đối soát
+      for (const shift of pendingShifts) {
+        const shiftOrderData = shiftOrdersMap.get(shift.id)!;
+        const actualCodCollected = shiftOrderData.hasLinkedPods
+          ? shiftOrderData.podCodTotal
+          : roundMoney(Number(shift.codCollected || 0));
+        const submittedAmount = roundMoney(Number(shift.codSubmitted || 0));
+        const discrepancy = roundMoney(actualCodCollected - submittedAmount);
+
+        if (discrepancy !== 0) {
+          const diffLabel =
+            discrepancy > 0
+              ? `thiếu ${discrepancy.toLocaleString('vi-VN')} VNĐ`
+              : `dư ${Math.abs(discrepancy).toLocaleString('vi-VN')} VNĐ`;
+          blockedReasons.push(
+            `Ca ${shift.id} có chênh lệch COD (${diffLabel}: thực thu ${actualCodCollected.toLocaleString('vi-VN')} VNĐ, thực nộp ${submittedAmount.toLocaleString('vi-VN')} VNĐ)`,
+          );
+          continue;
+        }
+
+        let podShortfallCount = 0;
+        for (const order of shiftOrderData.orders) {
+          const expectedCollect = getExpectedDriverCollectAmount(order);
+          const podCollected = shiftOrderData.podCodByOrderId.get(order.id) ?? 0;
+          const hasPodShortfall =
+            order.codSettlementStatus === CodSettlementStatus.SHORTFALL_PENDING_REVIEW ||
+            (expectedCollect > 0 && podCollected < expectedCollect);
+
+          if (hasPodShortfall) {
+            podShortfallCount++;
+          } else if (
+            expectedCollect > 0 &&
+            order.codSettlementStatus === CodSettlementStatus.COLLECTED_BY_DRIVER
+          ) {
+            ordersToReconcile.push(order);
+          }
+        }
+
+        if (podShortfallCount > 0) {
+          blockedReasons.push(
+            `Ca ${shift.id} có ${podShortfallCount} đơn hàng thu thiếu COD (SHORTFALL_PENDING_REVIEW)`,
+          );
+        }
+      }
+
+      if (blockedReasons.length > 0) {
+        throw new BadRequestException(
+          `Không thể duyệt đối soát hàng loạt vì có ca chênh lệch COD hoặc đơn thu thiếu: ${blockedReasons.join('; ')}`,
+        );
+      }
+
+      // 5. All pending shifts are verified 100% matched and free of shortfall — commit atomically
+      const reconciledShiftIds: string[] = [];
       for (const shift of pendingShifts) {
         shift.status = ShiftStatus.CLOSED;
-        // Nếu chưa có codSubmitted thì mặc định = codCollected (khớp 100%)
-        if (!shift.codSubmitted || Number(shift.codSubmitted) === 0) {
-          shift.codSubmitted = Number(shift.codCollected);
-        }
         shift.reconciledBy = user.sub;
         shift.reconciledAt = now;
         reconciledShiftIds.push(shift.id);
       }
 
-      // 4. Bulk save shifts
       await manager.save(Shift, pendingShifts);
 
-      // 5. Cập nhật trạng thái tài xế sang OFFLINE
+      const reconciledOrderIds: string[] = [];
+      for (const order of ordersToReconcile) {
+        const allocation = computeFullReconciledAllocation(order);
+        order.codSettlementStatus = CodSettlementStatus.RECONCILED_AT_HUB;
+        order.shortfallAmount = 0;
+        order.settledShopCodAmount = allocation.settledShopCodAmount;
+        order.platformFeeCollected = allocation.platformFeeCollected;
+        order.updatedAt = now;
+        reconciledOrderIds.push(order.id);
+      }
+
+      if (ordersToReconcile.length > 0) {
+        await manager.save(Order, ordersToReconcile);
+      }
+
+      // 6. Cập nhật trạng thái tài xế sang OFFLINE
       const driverIds = pendingShifts
         .filter(
           (s) =>
@@ -557,12 +1169,16 @@ export class ReportsService {
           .execute();
       }
 
+      await this.invalidateDashboardCache();
+
       const skippedCount = shifts.length - pendingShifts.length;
 
       return {
         success: true,
         reconciledCount: reconciledShiftIds.length,
         reconciledShiftIds,
+        reconciledOrdersCount: reconciledOrderIds.length,
+        reconciledOrderIds,
         skippedCount,
         message: `Đã duyệt ${reconciledShiftIds.length} ca${skippedCount > 0 ? `, bỏ qua ${skippedCount} ca đã đối soát` : ''}`,
       };
@@ -624,14 +1240,12 @@ export class ReportsService {
 
     if (startDate) {
       shiftQuery = shiftQuery.andWhere('shift.start_time >= :startDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        startDate: startOfDay(new Date(startDate)),
+        startDate: this.toLocalDayStart(startDate),
       });
     }
     if (endDate) {
       shiftQuery = shiftQuery.andWhere('shift.start_time <= :endDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        endDate: endOfDay(new Date(endDate)),
+        endDate: this.toLocalDayEnd(endDate),
       });
     }
     if (driverId) {
@@ -715,14 +1329,12 @@ export class ReportsService {
 
     if (startDate) {
       orderQuery = orderQuery.andWhere('order.updated_at >= :startDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        startDate: startOfDay(new Date(startDate)),
+        startDate: this.toLocalDayStart(startDate),
       });
     }
     if (endDate) {
       orderQuery = orderQuery.andWhere('order.updated_at <= :endDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        endDate: endOfDay(new Date(endDate)),
+        endDate: this.toLocalDayEnd(endDate),
       });
     }
 
@@ -813,14 +1425,12 @@ export class ReportsService {
 
     if (startDate) {
       qb.andWhere('order.created_at >= :startDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        startDate: startOfDay(new Date(startDate)),
+        startDate: this.toLocalDayStart(startDate),
       });
     }
     if (endDate) {
       qb.andWhere('order.created_at <= :endDate', {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        endDate: endOfDay(new Date(endDate)),
+        endDate: this.toLocalDayEnd(endDate),
       });
     }
     if (status && status !== 'ALL') {
@@ -833,12 +1443,22 @@ export class ReportsService {
     }>();
 
     const STATUS_MAP: Record<string, string> = {
-      NEW: 'Chờ phân công',
+      CREATED: 'Mới tạo',
+      CONFIRMED: 'Đã xác nhận',
+      PICKUP_ASSIGNED: 'Chờ lấy hàng',
+      PICKING_UP: 'Đang lấy hàng',
+      PICKED_UP: 'Đã lấy hàng',
+      AT_HUB: 'Đã nhập Hub',
+      READY_FOR_TRANSFER: 'Chờ trung chuyển',
+      IN_TRANSFER: 'Đang trung chuyển',
+      NEW: 'Sẵn sàng giao',
       ASSIGNED: 'Đã phân công',
       IN_TRANSIT: 'Đang giao hàng',
       DELIVERED: 'Giao thành công',
       FAILED: 'Giao thất bại',
       RESCHEDULED: 'Hẹn giao lại',
+      RETURNING: 'Đang hoàn hàng',
+      RETURNED: 'Đã hoàn hàng',
       CANCELLED: 'Đã hủy',
     };
 
@@ -846,7 +1466,10 @@ export class ReportsService {
       const rawItem = raw[index];
       const driverName = rawItem?.driverName || rawItem?.driver_user_full_name || 'Chưa phân công';
       const weight = Number(o.weightKg || 1);
-      const deliveryFee = Math.round(20000 + Math.max(0, weight - 1) * 5000);
+      const deliveryFee =
+        o.deliveryFee !== undefined && o.deliveryFee !== null && Number(o.deliveryFee) >= 0
+          ? Number(o.deliveryFee)
+          : Math.round(20000 + Math.max(0, weight - 1) * 5000);
 
       const row = sheet.addRow([
         o.code || o.id,
@@ -898,10 +1521,31 @@ export class ReportsService {
     return { platformRevenue, driverIncome };
   }
 
-  async getAnalytics(days: number) {
-    const end = endOfDay(new Date());
-    const start = startOfDay(new Date());
-    start.setDate(start.getDate() - days);
+  async getAnalytics(days: number, startDate?: string, endDate?: string) {
+    const normalizedDays = Math.max(1, Number(days) || 7);
+    const isCustomRange = Boolean(startDate && endDate);
+    const now = new Date();
+    const { start, end } = isCustomRange
+      ? this.resolveCustomDateBounds(startDate!, endDate!)
+      : {
+          start:
+            normalizedDays <= 7
+              ? startOfWeek(now, { weekStartsOn: 1 })
+              : normalizedDays <= 31
+                ? startOfMonth(now)
+                : startOfYear(now),
+          end:
+            normalizedDays <= 7
+              ? endOfWeek(now, { weekStartsOn: 1 })
+              : normalizedDays <= 31
+                ? endOfMonth(now)
+                : endOfYear(now),
+        };
+
+    const customSpanDays = Math.max(
+      1,
+      Math.floor((end.getTime() - start.getTime()) / (24 * 60 * 60 * 1000)) + 1,
+    );
 
     // ── 1. Revenue Report ──────────────────────────────────────────────
     const deliveredOrders = await this.orderRepo
@@ -914,32 +1558,150 @@ export class ReportsService {
     let totalPlatformRevenue = 0;
     let totalDriverPayout = 0;
 
-    const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
-    const weekBuckets = dayLabels.map((label) => ({
-      label,
-      grossRevenue: 0,
-      platformRevenue: 0,
-      driverPayout: 0,
-      deliveredOrders: 0,
-    }));
+    type RevenueBucket = {
+      label: string;
+      grossRevenue: number;
+      platformRevenue: number;
+      driverPayout: number;
+      deliveredOrders: number;
+    };
 
-    deliveredOrders.forEach((o) => {
-      const grossFee = this.computeGrossFee(o);
-      const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+    let chartData: RevenueBucket[];
 
-      totalGrossRevenue += grossFee;
-      totalPlatformRevenue += platformRevenue;
-      totalDriverPayout += driverIncome;
+    if (!isCustomRange && normalizedDays <= 7) {
+      const dayLabels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+      chartData = dayLabels.map((label) => ({
+        label,
+        grossRevenue: 0,
+        platformRevenue: 0,
+        driverPayout: 0,
+        deliveredOrders: 0,
+      }));
 
-      const d = o.createdAt ? new Date(o.createdAt) : new Date();
-      // MySQL WEEKDAY: 0=Mon … 6=Sun  |  JS getDay: 0=Sun … 6=Sat
-      const jsDay = d.getDay();
-      const weekdayIdx = jsDay === 0 ? 6 : jsDay - 1; // map to 0=Mon…6=Sun
-      weekBuckets[weekdayIdx].grossRevenue += grossFee;
-      weekBuckets[weekdayIdx].platformRevenue += platformRevenue;
-      weekBuckets[weekdayIdx].driverPayout += driverIncome;
-      weekBuckets[weekdayIdx].deliveredOrders += 1;
-    });
+      deliveredOrders.forEach((o) => {
+        const grossFee = this.computeGrossFee(o);
+        const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+
+        totalGrossRevenue += grossFee;
+        totalPlatformRevenue += platformRevenue;
+        totalDriverPayout += driverIncome;
+
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const jsDay = d.getDay();
+        const weekdayIdx = jsDay === 0 ? 6 : jsDay - 1;
+        chartData[weekdayIdx].grossRevenue += grossFee;
+        chartData[weekdayIdx].platformRevenue += platformRevenue;
+        chartData[weekdayIdx].driverPayout += driverIncome;
+        chartData[weekdayIdx].deliveredOrders += 1;
+      });
+    } else if (
+      (!isCustomRange && normalizedDays <= 31) ||
+      (isCustomRange && customSpanDays <= 31)
+    ) {
+      // Current calendar month or custom range <= 31 days: daily buckets (dd/MM)
+      chartData = [];
+      const bucketByKey = new Map<string, RevenueBucket>();
+      const cursor = startOfDay(new Date(start));
+      while (cursor <= end) {
+        const key = this.formatDateKey(cursor);
+        const bucket: RevenueBucket = {
+          label: this.formatDayMonth(cursor),
+          grossRevenue: 0,
+          platformRevenue: 0,
+          driverPayout: 0,
+          deliveredOrders: 0,
+        };
+        chartData.push(bucket);
+        bucketByKey.set(key, bucket);
+        cursor.setDate(cursor.getDate() + 1);
+      }
+
+      deliveredOrders.forEach((o) => {
+        const grossFee = this.computeGrossFee(o);
+        const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+
+        totalGrossRevenue += grossFee;
+        totalPlatformRevenue += platformRevenue;
+        totalDriverPayout += driverIncome;
+
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const bucket = bucketByKey.get(this.formatDateKey(d));
+        if (bucket) {
+          bucket.grossRevenue += grossFee;
+          bucket.platformRevenue += platformRevenue;
+          bucket.driverPayout += driverIncome;
+          bucket.deliveredOrders += 1;
+        }
+      });
+    } else if (isCustomRange) {
+      // Custom range > 31 days: monthly buckets (Tháng M or Tháng M/YYYY)
+      const monthBuckets = this.buildMonthlyBuckets(start, end);
+      const bucketByMonthKey = new Map<string, RevenueBucket>();
+      chartData = monthBuckets.map((m) => {
+        const bucket: RevenueBucket = {
+          label: m.label,
+          grossRevenue: 0,
+          platformRevenue: 0,
+          driverPayout: 0,
+          deliveredOrders: 0,
+        };
+        bucketByMonthKey.set(m.key, bucket);
+        return bucket;
+      });
+
+      deliveredOrders.forEach((o) => {
+        const grossFee = this.computeGrossFee(o);
+        const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+
+        totalGrossRevenue += grossFee;
+        totalPlatformRevenue += platformRevenue;
+        totalDriverPayout += driverIncome;
+
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        const bucket = bucketByMonthKey.get(monthKey);
+        if (bucket) {
+          bucket.grossRevenue += grossFee;
+          bucket.platformRevenue += platformRevenue;
+          bucket.driverPayout += driverIncome;
+          bucket.deliveredOrders += 1;
+        }
+      });
+    } else {
+      // Current year grouped into 4 quarters: Quý 1, Quý 2, Quý 3, Quý 4
+      const quarterBuckets = this.buildQuarterBuckets();
+      const bucketByQuarter = new Map<number, RevenueBucket>();
+      chartData = quarterBuckets.map((qb) => {
+        const bucket: RevenueBucket = {
+          label: qb.label,
+          grossRevenue: 0,
+          platformRevenue: 0,
+          driverPayout: 0,
+          deliveredOrders: 0,
+        };
+        bucketByQuarter.set(qb.quarter, bucket);
+        return bucket;
+      });
+
+      deliveredOrders.forEach((o) => {
+        const grossFee = this.computeGrossFee(o);
+        const { platformRevenue, driverIncome } = this.computeRevenueSplit(grossFee);
+
+        totalGrossRevenue += grossFee;
+        totalPlatformRevenue += platformRevenue;
+        totalDriverPayout += driverIncome;
+
+        const d = o.createdAt ? new Date(o.createdAt) : new Date();
+        const q = Math.floor(d.getMonth() / 3) + 1;
+        const bucket = bucketByQuarter.get(q);
+        if (bucket) {
+          bucket.grossRevenue += grossFee;
+          bucket.platformRevenue += platformRevenue;
+          bucket.driverPayout += driverIncome;
+          bucket.deliveredOrders += 1;
+        }
+      });
+    }
 
     const revenueReport = {
       summary: {
@@ -948,7 +1710,7 @@ export class ReportsService {
         totalDriverPayout,
         deliveredCount: deliveredOrders.length,
       },
-      chartData: weekBuckets,
+      chartData,
     };
 
     // ── 2. Top Drivers by Revenue ──────────────────────────────────────
@@ -1063,8 +1825,13 @@ export class ReportsService {
 
   // ─── Analytics Excel Export ──────────────────────────────────────────
 
-  async generateAnalyticsExcelExport(days: number, type: string): Promise<ExcelJS.Workbook> {
-    const data = await this.getAnalytics(days);
+  async generateAnalyticsExcelExport(
+    days: number,
+    type: string,
+    startDate?: string,
+    endDate?: string,
+  ): Promise<ExcelJS.Workbook> {
+    const data = await this.getAnalytics(days, startDate, endDate);
 
     const workbook = new ExcelJS.Workbook();
     workbook.creator = 'SmartExpress System';

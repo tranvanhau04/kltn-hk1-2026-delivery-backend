@@ -8,26 +8,40 @@ import {
   UseInterceptors,
   UploadedFile,
   Query,
+  HttpException,
+  InternalServerErrorException,
   ForbiddenException,
+  Logger,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Throttle } from '@nestjs/throttler';
 import { OrdersService } from './orders.service';
 import { UpdateCoordinatesDto } from './dto/update-coordinates.dto';
 import { QueryOrderDto } from './dto/query-order.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { UpdateOrderDto } from './dto/update-order.dto';
-import { Order, OrderStatus } from '../entities/order.entity';
+import { UpdateOrderStatusDto } from './dto/update-order-status.dto';
+import { AssignDriverDto } from './dto/assign-driver.dto';
+import { StartReturnDto } from './dto/start-return.dto';
+import { CompleteReturnDto } from './dto/complete-return.dto';
+import { Order } from '../entities/order.entity';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { UserRole } from '../entities/user.entity';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 
+const EXCEL_UPLOAD_LIMIT_BYTES = 10 * 1024 * 1024; // 10MB
+
 @Controller('orders')
+@Roles(UserRole.ADMIN, UserRole.DISPATCHER)
 export class OrdersController {
+  private readonly logger = new Logger(OrdersController.name);
+
   constructor(private readonly ordersService: OrdersService) {}
 
   /** POST /api/orders — create manual order */
   @Post()
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
   create(@Body() dto: CreateOrderDto) {
     return this.ordersService.create(dto);
@@ -112,13 +126,36 @@ export class OrdersController {
    */
   @Patch(':id/status')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  updateStatus(
+  updateStatus(@Param('id') id: string, @Body() dto: UpdateOrderStatusDto): Promise<Order> {
+    return this.ordersService.updateStatus(id, dto.status, dto.note, dto.driverId);
+  }
+
+  /**
+   * POST /api/orders/:id/return/start
+   * Transitions a FAILED order into RETURNING with a mandatory returnReason.
+   */
+  @Post(':id/return/start')
+  @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
+  startReturn(
     @Param('id') id: string,
-    @Body('status') status: OrderStatus,
-    @Body('note') note?: string,
-    @Body('driverId') driverId?: string,
+    @Body() dto: StartReturnDto,
+    @CurrentUser() user: JwtPayload,
   ): Promise<Order> {
-    return this.ordersService.updateStatus(id, status, note, driverId);
+    return this.ordersService.startReturn(id, dto, user);
+  }
+
+  /**
+   * POST /api/orders/:id/return/complete
+   * Transitions a RETURNING order into RETURNED and sets codSettlementStatus = RETURN_FEE_PENDING.
+   */
+  @Post(':id/return/complete')
+  @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
+  completeReturn(
+    @Param('id') id: string,
+    @Body() dto: CompleteReturnDto,
+    @CurrentUser() user: JwtPayload,
+  ): Promise<Order> {
+    return this.ordersService.completeReturn(id, dto, user);
   }
 
   /**
@@ -127,12 +164,8 @@ export class OrdersController {
    */
   @Patch(':id/assign')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  assignDriver(
-    @Param('id') id: string,
-    @Body('driverId') driverId: string,
-    @Body('note') note?: string,
-  ): Promise<Order> {
-    return this.ordersService.assignDriver(id, driverId, note);
+  assignDriver(@Param('id') id: string, @Body() dto: AssignDriverDto): Promise<Order> {
+    return this.ordersService.assignDriver(id, dto.driverId, dto.note);
   }
 
   /**
@@ -140,18 +173,22 @@ export class OrdersController {
    * Upload an excel file to bulk import orders.
    */
   @Post('import-excel')
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: EXCEL_UPLOAD_LIMIT_BYTES },
+    }),
+  )
   async importExcel(@UploadedFile() file: Express.Multer.File) {
     try {
       return await this.ordersService.importExcel(file);
     } catch (error: unknown) {
-      console.error('Import Excel Error:', error);
-      return {
-        statusCode: 500,
-        message: (error as Error).message,
-        stack: (error as Error).stack,
-      };
+      if (error instanceof HttpException) {
+        throw error;
+      }
+      this.logger.error('Failed to process uploaded Excel file', error);
+      throw new InternalServerErrorException('Không thể xử lý tệp Excel tải lên');
     }
   }
 }

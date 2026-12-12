@@ -46,7 +46,7 @@ export class ReportsController {
   @Get('kpis')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
   async getKpis(
-    @Query('period') period?: 'week' | 'month' | 'custom',
+    @Query('period') period?: 'week' | 'month' | 'quarter' | 'custom',
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
   ) {
@@ -56,7 +56,7 @@ export class ReportsController {
   @Get()
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
   async getReports(
-    @Query('period') period?: 'week' | 'month' | 'custom',
+    @Query('period') period?: 'week' | 'month' | 'quarter' | 'custom',
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
   ) {
@@ -162,15 +162,21 @@ export class ReportsController {
    */
   @Get('analytics')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  async getAnalytics(@Query('days') days?: string, @Query('period') period?: string) {
+  async getAnalytics(
+    @Query('days') days?: string,
+    @Query('period') period?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+  ) {
     let numDays = Number(days);
     if (!numDays || isNaN(numDays)) {
       if (period === 'month' || period === '30' || period === '30d') numDays = 30;
-      else if (period === 'custom' || period === '90' || period === '90d') numDays = 90;
+      else if (period === 'quarter' || period === 'custom' || period === '90' || period === '90d')
+        numDays = 90;
       else if (period === 'week' || period === '7' || period === '7d') numDays = 7;
       else numDays = Number(period) || 7;
     }
-    return this.reportsService.getAnalytics(numDays);
+    return this.reportsService.getAnalytics(numDays, startDate, endDate);
   }
 
   /**
@@ -184,17 +190,22 @@ export class ReportsController {
     @Query('days') days?: string,
     @Query('period') period?: string,
     @Query('type') type?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
   ) {
     let numDays = Number(days);
     if (!numDays || isNaN(numDays)) {
       if (period === 'month' || period === '30' || period === '30d') numDays = 30;
-      else if (period === 'custom' || period === '90' || period === '90d') numDays = 90;
+      else if (period === 'quarter' || period === 'custom' || period === '90' || period === '90d')
+        numDays = 90;
       else if (period === 'week' || period === '7' || period === '7d') numDays = 7;
       else numDays = Number(period) || 7;
     }
     const workbook = await this.reportsService.generateAnalyticsExcelExport(
       numDays,
       type || 'revenue',
+      startDate,
+      endDate,
     );
     const typeNameMap: Record<string, string> = {
       revenue: 'doanh-thu',
@@ -202,7 +213,9 @@ export class ReportsController {
       top_customers: 'top-khach-hang',
     };
     const suffix = (type && typeNameMap[type]) || 'phan-tich';
-    const filename = `Bao-cao-${suffix}-SmartExpress-${new Date().toISOString().split('T')[0]}.xlsx`;
+    const rangeSuffix =
+      startDate && endDate ? `${startDate}_den_${endDate}` : new Date().toISOString().split('T')[0];
+    const filename = `Bao-cao-${suffix}-SmartExpress-${rangeSuffix}.xlsx`;
     res.setHeader(
       'Content-Type',
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
