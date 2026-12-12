@@ -1,98 +1,145 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# SmartExpress — Delivery Backend API (NestJS 11)
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+Hệ thống Backend cho đề tài Khóa luận Tốt nghiệp **Xây dựng Hệ thống Quản lý Giao hàng Chặng cuối Tích hợp Tối ưu hóa Lộ trình (SmartExpress / SmartDelivery)**.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+- **Production API (Railway):** `https://kltn-hk1-2026-delivery-backend-production.up.railway.app/api`
+- **Production Web Admin (Vercel):** `https://kltn-hk1-2026-delivery-web.vercel.app`
+- **Nhóm thực hiện:** Trần Văn Hậu & Tô Hoàng Thành (HK1 2026)
 
-## Description
+---
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+## 1. Kiến trúc & Công nghệ chính
 
-## Project setup
+- **Framework:** NestJS 11 + TypeScript (phân tầng `Controller → Service → Repository` + DTO `class-validator`)
+- **Cơ sở dữ liệu:** MySQL 8.0 (14 bảng chuẩn hóa với TypeORM, Pessimistic Write Lock cho đối soát COD)
+- **Caching & Realtime:** Redis (`cache-manager-redis-yet` + `@socket.io/redis-adapter`) & Socket.IO (`WsThrottlerGuard`)
+- **Tối ưu hóa lộ trình (CVRP):** Balanced K-Means + OSRM Table API / Haversine × 1.35 Fallback (`Strategy Pattern` + `Circuit Breaker`) + Nearest-Neighbor & 2-Opt Local Search + Inter-Route Swap
+- **Lưu trữ ảnh POD:** AWS S3 Private Bucket + Presigned URL + kiểm tra định dạng file bằng Magic Bytes
+- **Bảo mật:** JWT Stateless Auth, RBAC (`ADMIN`, `DISPATCHER`, `DRIVER`), chống IDOR, Helmet, Rate Limiting
+- **Trợ lý AI:** AI Analyst Hybrid Agentic RAG (truy vấn chỉ đọc SQL thời gian thực + Gemini API)
 
+---
+
+## 2. Yêu cầu môi trường
+
+- Node.js `>= 20.x` và npm `>= 10.x`
+- Docker & Docker Compose (khuyến nghị để chạy nhanh MySQL 8.0 & Redis) **hoặc** MySQL 8.0 + Redis cài cục bộ
+
+---
+
+## 3. Hướng dẫn cài đặt & khởi chạy cục bộ (Clone & Run)
+
+### Bước 1: Clone repository & cài đặt thư viện
 ```bash
-$ npm install
+git clone https://github.com/tranvanhau04/kltn-hk1-2026-delivery-backend.git
+cd kltn-hk1-2026-delivery-backend
+npm install
 ```
 
-## Compile and run the project
-
+### Bước 2: Khởi động MySQL 8.0 & Redis bằng Docker Compose
+File `docker-compose.yml` sẽ tự động nạp schema và dữ liệu khởi tạo từ `init-db/init.sql`:
 ```bash
-# development
-$ npm run start
-
-# watch mode
-$ npm run start:dev
-
-# production mode
-$ npm run start:prod
+docker-compose up -d
 ```
 
-## Run tests
-
+### Bước 3: Cấu hình biến môi trường (`.env`)
+Sao chép từ file mẫu `.env.example` và điền thông tin kết nối CSDL/Redis của máy bạn:
 ```bash
-# unit tests
-$ npm run test
+cp .env.example .env
+```
+Các biến quan trọng:
+```env
+PORT=3001
+DB_HOST=localhost
+DB_PORT=3306
+DB_USERNAME=root
+DB_PASSWORD=sapassword
+DB_NAME=delivery_db
 
-# e2e tests
-$ npm run test:e2e
+REDIS_HOST=localhost
+REDIS_PORT=6379
+REDIS_PASSWORD=
 
-# test coverage
-$ npm run test:cov
+JWT_SECRET=kltn_hk1_2026_delivery_jwt_secret_key_change_in_production
+CORS_ORIGIN=*
+```
+*(Nếu dùng AWS S3 hoặc Gemini AI Analyst, bổ sung thêm `S3_*` và `GEMINI_API_KEY` theo `.env.example`; nếu để trống S3, hệ thống dự phòng lưu ảnh cục bộ tại `/uploads/pod`).*
+
+### Bước 4: Nạp dữ liệu mẫu đầy đủ (Seeder)
+```bash
+npm run seed:full
 ```
 
-## Deployment
-
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
-
+### Bước 5: Chạy ứng dụng
 ```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+# Chế độ phát triển (watch mode)
+npm run start:dev
+
+# Hoặc build & chạy production
+npm run build
+npm run start:prod
+```
+Backend khởi chạy tại `http://localhost:3001/api` (kiểm tra trạng thái tại `GET http://localhost:3001/api/health`).
+
+---
+
+## 4. Tài khoản Demo mặc định
+
+| Vai trò | Email | Mật khẩu mặc định (Seed / Local) |
+| :--- | :--- | :--- |
+| **ADMIN** | `admin@smartexpress.vn` | `123456` *(hoặc mật khẩu đã cập nhật trên Railway)* |
+| **DISPATCHER** | `dispatcher1@smartexpress.vn` *(hoặc `dieupoi01@smartexpress.vn`)* | `123456` |
+| **DRIVER** | `driver01@smartexpress.vn` | `123456` |
+
+---
+
+## 5. Kiểm thử & Tài liệu API
+
+### Chạy Unit Test & Lint
+```bash
+# Chạy toàn bộ bộ Unit Test (Jest)
+npm test
+
+# Kiểm tra độ phủ test
+npm run test:cov
+
+# Kiểm tra lint & build
+npm run lint
+npm run build
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+### Bộ sưu tập Postman (Postman Collection v2.1)
+- File đặt ngay trong repo: [`SmartExpress_API.postman_collection.json`](./SmartExpress_API.postman_collection.json)
+- Import vào Postman, chỉnh biến `baseUrl` (`https://kltn-hk1-2026-delivery-backend-production.up.railway.app/api` hoặc `http://localhost:3001/api`) và chạy request **Login Admin** / **Login Driver** — script tự động lưu JWT token vào biến môi trường cho toàn bộ các request còn lại (bao gồm cả test case lỗi `400`, `401`, `403`, `404`).
 
-## Resources
+### Giả lập GPS tài xế (phục vụ test Live Tracking)
+```bash
+npm run simulate:driver
+# Hoặc toàn bộ đội xe
+npm run simulate:all
+```
 
-Check out a few resources that may come in handy when working with NestJS:
+---
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+## 6. Cấu trúc thư mục chính
 
-## Support
-
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
-
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+```text
+src/
+├── adapters/         # RedisIoAdapter cho Socket.IO scaling
+├── ai-analyst/       # Trợ lý AI Hybrid Agentic RAG
+├── auth/             # JWT Auth, Guards, RolesGuard, DTOs
+├── common/           # Circuit Breaker, Notification Factory, Utils
+├── database/seeds/   # Full production seeder
+├── depots/           # Quản lý kho/bưu cục
+├── drivers/          # Quản lý tài xế, thu nhập, lịch sử ca, import Excel
+├── entities/         # 14 TypeORM Entities chuẩn hóa
+├── orders/           # CRUD đơn hàng, import Excel, kiểm tra tọa độ vùng
+├── reports/          # Dashboard KPI, 4-tab Analytics, đối soát COD (Lock), xuất Excel
+├── routes/           # Xác nhận & quản lý tuyến đường giao hàng
+├── shifts/           # Mở/đóng ca tài xế, hoàn đơn chưa giao về NEW
+├── stops/            # Xác nhận đến điểm (Geofence), upload ảnh POD (S3), báo thất bại
+├── tracking/         # Socket.IO Gateway, WsThrottlerGuard, Live Tracking
+├── users/            # Quản lý người dùng & phân quyền RBAC
+├── vrp/              # CVRP Solver & DistanceMatrix Strategies (OSRM / Haversine)
+└── zones/            # Quản lý vùng giao hàng GeoJSON & phân công tài xế độc quyền
+```
