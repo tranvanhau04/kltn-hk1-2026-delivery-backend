@@ -445,7 +445,7 @@ export class ReportsService {
       .leftJoin('users', 'u', 'u.id = shift.driver_id')
       .addSelect('u.full_name', 'driverFullName')
       .where('shift.start_time >= :start AND shift.start_time <= :end', { start, end })
-      .orderBy('shift.start_time', 'DESC');
+      .orderBy('COALESCE(shift.end_time, shift.start_time)', 'DESC');
 
     const { entities: shifts, raw: rawShifts } = await shiftsQuery.getRawAndEntities<{
       driverFullName?: string;
@@ -1236,7 +1236,7 @@ export class ReportsService {
       .addSelect('u.full_name', 'driverFullName')
       .leftJoin('users', 'ru', 'ru.id = shift.reconciled_by')
       .addSelect('ru.full_name', 'reconciledByName')
-      .orderBy('shift.start_time', 'DESC');
+      .orderBy('COALESCE(shift.end_time, shift.start_time)', 'DESC');
 
     if (startDate) {
       shiftQuery = shiftQuery.andWhere('shift.start_time >= :startDate', {

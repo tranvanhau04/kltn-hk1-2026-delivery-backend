@@ -417,7 +417,9 @@ export class PickupsService {
       );
     }
 
-    qb.orderBy('order.createdAt', 'DESC');
+    qb.orderBy('order.updatedAt', 'DESC')
+      .addOrderBy('order.createdAt', 'DESC')
+      .addOrderBy('order.id', 'DESC');
     qb.skip((page - 1) * limit);
     qb.take(limit);
 
@@ -557,7 +559,9 @@ export class PickupsService {
       );
     }
 
-    qb.orderBy('task.createdAt', 'DESC');
+    qb.orderBy('task.updatedAt', 'DESC')
+      .addOrderBy('task.createdAt', 'DESC')
+      .addOrderBy('task.id', 'DESC');
     qb.skip((page - 1) * limit);
     qb.take(limit);
 

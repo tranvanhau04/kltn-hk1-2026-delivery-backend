@@ -223,7 +223,7 @@ export class ZonesService {
   // ─── Zone CRUD ──────────────────────────────────────────────────────────────
 
   async findAll(): Promise<ZoneWithMetrics[]> {
-    const zones = await this.zoneRepo.find({ order: { createdAt: 'ASC' } });
+    const zones = await this.zoneRepo.find({ order: { createdAt: 'DESC', id: 'DESC' } });
     if (zones.length === 0) return [];
 
     const zoneIds = zones.map((z) => z.id);

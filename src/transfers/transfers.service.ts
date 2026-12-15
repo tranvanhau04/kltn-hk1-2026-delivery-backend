@@ -104,7 +104,12 @@ export class TransfersService {
   }
 
   private serializeTransfer(transfer: HubTransfer) {
-    const items = transfer.items ?? [];
+    const items = [...(transfer.items ?? [])].sort((a, b) => {
+      const timeDiff =
+        new Date(b.createdAt ?? 0).getTime() - new Date(a.createdAt ?? 0).getTime();
+      if (timeDiff !== 0) return timeDiff;
+      return b.id.localeCompare(a.id);
+    });
     const totalWeightKg = round2(
       items.reduce((sum, it) => sum + Number(it.order?.weightKg ?? 0), 0),
     );
@@ -184,10 +189,11 @@ export class TransfersService {
     const candidateOrders = await this.orderRepo.find({
       where: [{ status: OrderStatus.READY_FOR_TRANSFER }, { status: OrderStatus.RETURNING }],
       relations: ['currentDepot', 'depot', 'pickupDepot'],
-      order: { updatedAt: 'ASC' },
+      order: { updatedAt: 'DESC', createdAt: 'DESC', id: 'DESC' },
     });
 
     const groupMap = new Map<string, PendingTransferGroup>();
+    const latestTimestampByGroup = new Map<string, number>();
 
     for (const order of candidateOrders) {
       if (busyOrderIds.has(order.id)) continue;
@@ -239,6 +245,12 @@ export class TransfersService {
         groupMap.set(groupKey, group);
       }
 
+      const orderTs = new Date(order.updatedAt ?? order.createdAt ?? 0).getTime();
+      const prevTs = latestTimestampByGroup.get(groupKey) ?? 0;
+      if (orderTs > prevTs) {
+        latestTimestampByGroup.set(groupKey, orderTs);
+      }
+
       const w = Number(order.weightKg ?? 0);
       const v = Number(order.volumeM3 ?? 0);
       group.orderCount += 1;
@@ -260,7 +272,13 @@ export class TransfersService {
       });
     }
 
-    const groups = Array.from(groupMap.values()).sort((a, b) => b.orderCount - a.orderCount);
+    const groups = Array.from(groupMap.values()).sort((a, b) => {
+      const timeDiff =
+        (latestTimestampByGroup.get(b.groupKey) ?? 0) -
+        (latestTimestampByGroup.get(a.groupKey) ?? 0);
+      if (timeDiff !== 0) return timeDiff;
+      return b.orderCount - a.orderCount;
+    });
     const totalOrders = groups.reduce((s, g) => s + g.orderCount, 0);
     const totalWeightKg = round2(groups.reduce((s, g) => s + g.totalWeightKg, 0));
 
@@ -316,7 +334,8 @@ export class TransfersService {
       );
     }
 
-    qb.orderBy('t.createdAt', 'DESC')
+    qb.orderBy('t.updatedAt', 'DESC')
+      .addOrderBy('t.createdAt', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);
 
