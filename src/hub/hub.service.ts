@@ -96,7 +96,7 @@ export class HubService {
         }),
       );
     }
-    taskQb.orderBy('task.handedOverAt', 'ASC');
+    taskQb.orderBy('task.handedOverAt', 'DESC').addOrderBy('task.createdAt', 'DESC');
 
     // 2. DROP_OFF_AT_HUB orders in CONFIRMED
     const dropOffQb = this.orderRepo
@@ -122,7 +122,7 @@ export class HubService {
         }),
       );
     }
-    dropOffQb.orderBy('order.createdAt', 'ASC');
+    dropOffQb.orderBy('order.updatedAt', 'DESC').addOrderBy('order.createdAt', 'DESC');
 
     // 3. AT_HUB orders waiting to be sorted into VRP pool (NEW) or Middle-Mile transfer (READY_FOR_TRANSFER)
     const sortingQb = this.orderRepo
@@ -149,7 +149,7 @@ export class HubService {
         }),
       );
     }
-    sortingQb.orderBy('order.hubArrivedAt', 'ASC');
+    sortingQb.orderBy('order.hubArrivedAt', 'DESC').addOrderBy('order.updatedAt', 'DESC');
 
     const [inboundTasks, dropOffOrders, sortingOrders] = await Promise.all([
       taskQb.getMany(),

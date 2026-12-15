@@ -243,7 +243,9 @@ export class OrdersService {
       );
     }
 
-    qb.orderBy('order.createdAt', 'DESC');
+    qb.orderBy('order.updatedAt', 'DESC')
+      .addOrderBy('order.createdAt', 'DESC')
+      .addOrderBy('order.id', 'DESC');
     qb.skip((page - 1) * limit);
     qb.take(limit);
 
@@ -280,7 +282,9 @@ export class OrdersService {
       qb.andWhere('COALESCE(currentDepot.region_id, depot.region_id) = :regionId', { regionId });
     }
 
-    qb.orderBy('order.createdAt', 'DESC');
+    qb.orderBy('order.updatedAt', 'DESC')
+      .addOrderBy('order.createdAt', 'DESC')
+      .addOrderBy('order.id', 'DESC');
     return qb.getMany();
   }
 
