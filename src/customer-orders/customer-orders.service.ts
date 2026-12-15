@@ -517,7 +517,9 @@ export class CustomerOrdersService {
       );
     }
 
-    qb.orderBy('order.createdAt', 'DESC')
+    qb.orderBy('order.updatedAt', 'DESC')
+      .addOrderBy('order.createdAt', 'DESC')
+      .addOrderBy('order.id', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);
 

@@ -588,7 +588,8 @@ export class DriversService {
     const [total, rawData] = await Promise.all([
       qb.clone().getCount(),
       qb
-        .orderBy('driver.license_plate', 'ASC')
+        .orderBy('user.created_at', 'DESC')
+        .addOrderBy('driver.license_plate', 'ASC')
         .offset(skip)
         .limit(limit)
         .getRawMany<DriverRawRow>(),
