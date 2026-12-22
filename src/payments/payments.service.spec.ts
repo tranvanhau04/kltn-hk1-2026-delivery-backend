@@ -9,9 +9,12 @@ import type { CodPayoutsService } from '../settlements/cod-payouts.service';
 
 describe('PaymentsService (Phase 4 SePay + Idempotency + Simulator Guard)', () => {
   let service: PaymentsService;
-  let bankTxRepo: jest.Mocked<
-    Pick<Repository<BankTransaction>, 'findOne' | 'create' | 'save' | 'createQueryBuilder'>
-  >;
+  let bankTxRepo: {
+    findOne: jest.Mock;
+    create: jest.Mock;
+    save: jest.Mock;
+    createQueryBuilder: jest.Mock;
+  };
   let payoutRepo: jest.Mocked<Pick<Repository<CodPayout>, 'findOne' | 'createQueryBuilder'>>;
   let codPayoutsService: jest.Mocked<Pick<CodPayoutsService, 'markPayoutPaid'>>;
   let envValues: Record<string, string>;
@@ -103,7 +106,7 @@ describe('PaymentsService (Phase 4 SePay + Idempotency + Simulator Guard)', () =
     bankTxRepo.findOne.mockResolvedValueOnce({
       id: 'existing-tx',
       status: BankTransactionStatus.MATCHED,
-    } as BankTransaction);
+    });
 
     const res = await service.handleSePayWebhook({
       dto: {

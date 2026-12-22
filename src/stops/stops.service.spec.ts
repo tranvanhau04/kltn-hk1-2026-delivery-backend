@@ -88,6 +88,10 @@ describe('StopsService — Milestone 5.1 COD Foundation (Unit)', () => {
       sequenceNo: 1,
       status: 'ARRIVED',
       arrivedAt: new Date(),
+      plannedEtaMin: null,
+      predictedEtaAt: null,
+      baselineDurationMin: null,
+      etaModelVersion: null,
       order,
       ...overrides,
     };
