@@ -25,7 +25,13 @@ export class Stop {
   @Column({ name: 'predicted_eta_at', type: 'timestamp', nullable: true })
   predictedEtaAt: Date | null;
 
-  @Column({ name: 'baseline_duration_min', type: 'decimal', precision: 8, scale: 2, nullable: true })
+  @Column({
+    name: 'baseline_duration_min',
+    type: 'decimal',
+    precision: 8,
+    scale: 2,
+    nullable: true,
+  })
   baselineDurationMin: number | null;
 
   @Column({ name: 'eta_model_version', type: 'varchar', length: 50, nullable: true })

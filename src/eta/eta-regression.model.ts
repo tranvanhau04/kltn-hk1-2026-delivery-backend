@@ -179,8 +179,7 @@ export function fitRidgeEtaModel(
   const y = samples.map((s) => Math.max(0, Number(s.actualDurationMin) || 0));
 
   const refMs = (
-    options.referenceDate ??
-    new Date(Math.max(...samples.map((s) => s.observedAt.getTime())))
+    options.referenceDate ?? new Date(Math.max(...samples.map((s) => s.observedAt.getTime())))
   ).getTime();
 
   const weights = samples.map((s) => {

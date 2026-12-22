@@ -26,10 +26,38 @@ export const DEFAULT_BENCHMARK_DEPOT: PureCvrpDepot = {
 };
 
 export const DEFAULT_BENCHMARK_SCENARIOS: BenchmarkScenario[] = [
-  { name: 'Small-20', numOrders: 20, numMotorbikes: 3, numVans: 1, radiusKm: 8, withTimeWindows: true },
-  { name: 'Medium-50', numOrders: 50, numMotorbikes: 5, numVans: 2, radiusKm: 12, withTimeWindows: true },
-  { name: 'Large-100', numOrders: 100, numMotorbikes: 8, numVans: 3, radiusKm: 15, withTimeWindows: true },
-  { name: 'XL-150', numOrders: 150, numMotorbikes: 10, numVans: 4, radiusKm: 18, withTimeWindows: false },
+  {
+    name: 'Small-20',
+    numOrders: 20,
+    numMotorbikes: 3,
+    numVans: 1,
+    radiusKm: 8,
+    withTimeWindows: true,
+  },
+  {
+    name: 'Medium-50',
+    numOrders: 50,
+    numMotorbikes: 5,
+    numVans: 2,
+    radiusKm: 12,
+    withTimeWindows: true,
+  },
+  {
+    name: 'Large-100',
+    numOrders: 100,
+    numMotorbikes: 8,
+    numVans: 3,
+    radiusKm: 15,
+    withTimeWindows: true,
+  },
+  {
+    name: 'XL-150',
+    numOrders: 150,
+    numMotorbikes: 10,
+    numVans: 4,
+    radiusKm: 18,
+    withTimeWindows: false,
+  },
 ];
 
 export interface AggregatedAlgorithmSummary {
@@ -86,12 +114,8 @@ export function generateSyntheticDataset(
 
     // ~15% heavy parcels (>20kg) requiring van/truck
     const isHeavyOrder = rng() < 0.15;
-    const weightKg = isHeavyOrder
-      ? round2(22 + rng() * 35)
-      : round2(0.5 + rng() * 9.5);
-    const volumeM3 = isHeavyOrder
-      ? round2(0.2 + rng() * 0.25)
-      : round2(0.005 + rng() * 0.04);
+    const weightKg = isHeavyOrder ? round2(22 + rng() * 35) : round2(0.5 + rng() * 9.5);
+    const volumeM3 = isHeavyOrder ? round2(0.2 + rng() * 0.25) : round2(0.005 + rng() * 0.04);
 
     let timeWindowStart: number | undefined;
     let timeWindowEnd: number | undefined;

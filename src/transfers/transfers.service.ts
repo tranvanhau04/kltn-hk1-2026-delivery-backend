@@ -105,8 +105,7 @@ export class TransfersService {
 
   private serializeTransfer(transfer: HubTransfer) {
     const items = [...(transfer.items ?? [])].sort((a, b) => {
-      const timeDiff =
-        new Date(b.createdAt ?? 0).getTime() - new Date(a.createdAt ?? 0).getTime();
+      const timeDiff = new Date(b.createdAt ?? 0).getTime() - new Date(a.createdAt ?? 0).getTime();
       if (timeDiff !== 0) return timeDiff;
       return b.id.localeCompare(a.id);
     });

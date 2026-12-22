@@ -358,7 +358,9 @@ describe('RoutesService', () => {
       ][];
 
       // Bulk order status -> ASSIGNED + driverId linked
-      const orderStatusCall = calls.find(([entity, , payload]) => entity === Order && payload.status === OrderStatus.ASSIGNED);
+      const orderStatusCall = calls.find(
+        ([entity, , payload]) => entity === Order && payload.status === OrderStatus.ASSIGNED,
+      );
       expect(orderStatusCall).toBeDefined();
       expect(orderStatusCall?.[2].driverId).toBe('driver-1');
 
@@ -368,7 +370,9 @@ describe('RoutesService', () => {
       expect(driverShiftCall?.[2].currentShiftStatus).toBe('BUSY');
 
       // Phase 3: estimatedDeliveryAt persisted for stops with estimatedArrivalMin
-      const etaCalls = calls.filter(([entity, , payload]) => entity === Order && payload.estimatedDeliveryAt instanceof Date);
+      const etaCalls = calls.filter(
+        ([entity, , payload]) => entity === Order && payload.estimatedDeliveryAt instanceof Date,
+      );
       expect(etaCalls).toHaveLength(2);
     });
 

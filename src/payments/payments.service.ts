@@ -52,7 +52,9 @@ export class PaymentsService {
 
   private isSimulatorAllowed(): boolean {
     const nodeEnv = (this.configService.get<string>('NODE_ENV') ?? 'development').toLowerCase();
-    const enabled = (this.configService.get<string>('ENABLE_BANK_SIMULATOR') ?? 'false').toLowerCase();
+    const enabled = (
+      this.configService.get<string>('ENABLE_BANK_SIMULATOR') ?? 'false'
+    ).toLowerCase();
     return nodeEnv !== 'production' && (enabled === 'true' || enabled === '1');
   }
 
@@ -181,7 +183,11 @@ export class PaymentsService {
   ) {
     const externalTxId = String(dto.referenceCode ?? dto.id ?? '').trim();
     if (!externalTxId) {
-      return { ok: false, status: BankTransactionStatus.FAILED, message: 'Thiếu mã giao dịch (id/referenceCode)' };
+      return {
+        ok: false,
+        status: BankTransactionStatus.FAILED,
+        message: 'Thiếu mã giao dịch (id/referenceCode)',
+      };
     }
 
     // 1. Idempotency check (UNIQUE external_tx_id)
@@ -230,9 +236,15 @@ export class PaymentsService {
     const normalizedCode = parsePayoutCodeFromContent(transferContent);
     if (!normalizedCode) {
       txRecord.status = BankTransactionStatus.UNMATCHED;
-      txRecord.errorNote = 'Không tìm thấy mã đối soát hợp lệ (SEPAYOUT <code>) trong nội dung chuyển khoản.';
+      txRecord.errorNote =
+        'Không tìm thấy mã đối soát hợp lệ (SEPAYOUT <code>) trong nội dung chuyển khoản.';
       await this.bankTxRepo.save(txRecord);
-      return { ok: true, status: txRecord.status, transactionId: txRecord.id, reason: txRecord.errorNote };
+      return {
+        ok: true,
+        status: txRecord.status,
+        transactionId: txRecord.id,
+        reason: txRecord.errorNote,
+      };
     }
 
     // Match payout ignoring dashes/spaces for robustness
@@ -248,7 +260,12 @@ export class PaymentsService {
       txRecord.status = BankTransactionStatus.UNMATCHED;
       txRecord.errorNote = `Không tìm thấy phiếu chi COD khớp với mã ${normalizedCode}.`;
       await this.bankTxRepo.save(txRecord);
-      return { ok: true, status: txRecord.status, transactionId: txRecord.id, reason: txRecord.errorNote };
+      return {
+        ok: true,
+        status: txRecord.status,
+        transactionId: txRecord.id,
+        reason: txRecord.errorNote,
+      };
     }
 
     txRecord.matchedType = 'COD_PAYOUT';
@@ -259,7 +276,12 @@ export class PaymentsService {
       txRecord.status = BankTransactionStatus.UNMATCHED;
       txRecord.errorNote = `Phiếu chi ${payout.code} đang ở trạng thái ${payout.status}, chỉ tự động xác nhận khi CONFIRMED.`;
       await this.bankTxRepo.save(txRecord);
-      return { ok: true, status: txRecord.status, transactionId: txRecord.id, reason: txRecord.errorNote };
+      return {
+        ok: true,
+        status: txRecord.status,
+        transactionId: txRecord.id,
+        reason: txRecord.errorNote,
+      };
     }
 
     // Exact amount check (tolerance < 1 VND)
@@ -268,7 +290,12 @@ export class PaymentsService {
       txRecord.status = BankTransactionStatus.AMOUNT_MISMATCH;
       txRecord.errorNote = `Sai lệch số tiền: nhận ${amount.toLocaleString('vi-VN')} VNĐ nhưng phiếu chi ${payout.code} yêu cầu ${expectedAmount.toLocaleString('vi-VN')} VNĐ.`;
       await this.bankTxRepo.save(txRecord);
-      return { ok: true, status: txRecord.status, transactionId: txRecord.id, reason: txRecord.errorNote };
+      return {
+        ok: true,
+        status: txRecord.status,
+        transactionId: txRecord.id,
+        reason: txRecord.errorNote,
+      };
     }
 
     // 3. Reconcile atomically via single-source-of-truth CodPayoutsService.markPayoutPaid()
@@ -321,7 +348,12 @@ export class PaymentsService {
       txRecord.errorNote = `Lỗi cập nhật phiếu chi ${payout.code}: ${msg}`;
       await this.bankTxRepo.save(txRecord);
       this.logger.error(`Auto-reconcile failed for payout=${payout.code}: ${msg}`);
-      return { ok: false, status: txRecord.status, transactionId: txRecord.id, reason: txRecord.errorNote };
+      return {
+        ok: false,
+        status: txRecord.status,
+        transactionId: txRecord.id,
+        reason: txRecord.errorNote,
+      };
     }
   }
 }

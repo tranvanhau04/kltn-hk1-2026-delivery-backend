@@ -2,17 +2,16 @@ import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Repository } from 'typeorm';
 import { PaymentsService } from './payments.service';
-import {
-  BankTransaction,
-  BankTransactionStatus,
-} from '../entities/bank-transaction.entity';
+import { BankTransaction, BankTransactionStatus } from '../entities/bank-transaction.entity';
 import { CodPayout, CodPayoutStatus } from '../entities/cod-payout.entity';
 import { UserRole } from '../entities/user.entity';
 import type { CodPayoutsService } from '../settlements/cod-payouts.service';
 
 describe('PaymentsService (Phase 4 SePay + Idempotency + Simulator Guard)', () => {
   let service: PaymentsService;
-  let bankTxRepo: jest.Mocked<Pick<Repository<BankTransaction>, 'findOne' | 'create' | 'save' | 'createQueryBuilder'>>;
+  let bankTxRepo: jest.Mocked<
+    Pick<Repository<BankTransaction>, 'findOne' | 'create' | 'save' | 'createQueryBuilder'>
+  >;
   let payoutRepo: jest.Mocked<Pick<Repository<CodPayout>, 'findOne' | 'createQueryBuilder'>>;
   let codPayoutsService: jest.Mocked<Pick<CodPayoutsService, 'markPayoutPaid'>>;
   let envValues: Record<string, string>;
@@ -140,14 +139,14 @@ describe('PaymentsService (Phase 4 SePay + Idempotency + Simulator Guard)', () =
   it('hard-blocks Mock Simulator in production or when disabled', async () => {
     const admin = { sub: 'admin-1', email: null, role: UserRole.ADMIN };
 
-    await expect(
-      service.simulatePayoutTransfer({ payoutId: 'payout-1' }, admin),
-    ).rejects.toThrow(ForbiddenException);
+    await expect(service.simulatePayoutTransfer({ payoutId: 'payout-1' }, admin)).rejects.toThrow(
+      ForbiddenException,
+    );
 
     envValues.NODE_ENV = 'production';
     envValues.ENABLE_BANK_SIMULATOR = 'true';
-    await expect(
-      service.simulatePayoutTransfer({ payoutId: 'payout-1' }, admin),
-    ).rejects.toThrow(ForbiddenException);
+    await expect(service.simulatePayoutTransfer({ payoutId: 'payout-1' }, admin)).rejects.toThrow(
+      ForbiddenException,
+    );
   });
 });

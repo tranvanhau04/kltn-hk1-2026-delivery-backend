@@ -4,10 +4,7 @@ import {
   solveNearestNeighborOnly,
   solveSequentialRoundRobin,
 } from './vrp-baselines';
-import {
-  generateSyntheticDataset,
-  runProposedSolver,
-} from './vrp-benchmark.runner';
+import { generateSyntheticDataset, runProposedSolver } from './vrp-benchmark.runner';
 
 describe('VRP Benchmark Suite (Phase 2)', () => {
   const scenario = {

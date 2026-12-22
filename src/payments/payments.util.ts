@@ -100,7 +100,10 @@ export function verifyWebhookSecret(params: {
       .createHmac('sha256', secret)
       .update(params.rawBodyString, 'utf8')
       .digest('hex');
-    const provided = params.signatureHeader.trim().toLowerCase().replace(/^sha256=/, '');
+    const provided = params.signatureHeader
+      .trim()
+      .toLowerCase()
+      .replace(/^sha256=/, '');
     return timingSafeEqualStrings(provided, expected);
   }
 

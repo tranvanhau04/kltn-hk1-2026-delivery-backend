@@ -128,7 +128,10 @@ export class EtaService {
 
     const driverIds = [...new Set(routes.map((r) => r.driverId))];
     const drivers = driverIds.length
-      ? await this.driverRepo.createQueryBuilder('d').where('d.userId IN (:...ids)', { ids: driverIds }).getMany()
+      ? await this.driverRepo
+          .createQueryBuilder('d')
+          .where('d.userId IN (:...ids)', { ids: driverIds })
+          .getMany()
       : [];
     const driverMap = new Map(drivers.map((d) => [d.userId, d]));
 
@@ -218,9 +221,9 @@ export class EtaService {
     let selectedMetrics = baselineMetrics;
     let selectedWeights: EtaModelWeightsJson = {
       featureNames: [...ETA_FEATURE_NAMES],
-      means: new Array(ETA_FEATURE_NAMES.length).fill(0),
-      stds: new Array(ETA_FEATURE_NAMES.length).fill(1),
-      coefficients: new Array(ETA_FEATURE_NAMES.length).fill(0),
+      means: new Array<number>(ETA_FEATURE_NAMES.length).fill(0),
+      stds: new Array<number>(ETA_FEATURE_NAMES.length).fill(1),
+      coefficients: new Array<number>(ETA_FEATURE_NAMES.length).fill(0),
       intercept: 0,
       lambda: 0,
     };
@@ -308,15 +311,18 @@ export class EtaService {
             rmseMin: active.rmseMin !== null ? Number(active.rmseMin) : null,
             mapePct: active.mapePct !== null ? Number(active.mapePct) : null,
             baselineMaeMin: active.baselineMaeMin !== null ? Number(active.baselineMaeMin) : null,
-            baselineRmseMin: active.baselineRmseMin !== null ? Number(active.baselineRmseMin) : null,
-            baselineMapePct: active.baselineMapePct !== null ? Number(active.baselineMapePct) : null,
+            baselineRmseMin:
+              active.baselineRmseMin !== null ? Number(active.baselineRmseMin) : null,
+            baselineMapePct:
+              active.baselineMapePct !== null ? Number(active.baselineMapePct) : null,
             notes: active.notes,
             createdAt: active.createdAt,
           }
         : {
             modelVersion: 'baseline-v1',
             modelType: 'BASELINE_FALLBACK' as EtaModelType,
-            notes: 'Chưa có mô hình hồi quy được kích hoạt; đang dùng ước tính baseline (OSRM/Haversine + thời gian phục vụ cố định 8 phút/điểm).',
+            notes:
+              'Chưa có mô hình hồi quy được kích hoạt; đang dùng ước tính baseline (OSRM/Haversine + thời gian phục vụ cố định 8 phút/điểm).',
           },
       recentSnapshots: recentSnapshots.map((s) => ({
         id: s.id,

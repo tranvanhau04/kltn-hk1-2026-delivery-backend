@@ -26,9 +26,7 @@ export class TransfersController {
     @CurrentUser() user: JwtPayload,
   ) {
     const effectiveFrom =
-      user.role === UserRole.DISPATCHER
-        ? resolveEffectiveDepotId(user, fromDepotId)
-        : fromDepotId;
+      user.role === UserRole.DISPATCHER ? resolveEffectiveDepotId(user, fromDepotId) : fromDepotId;
     return this.transfersService.getPendingGroups(effectiveFrom, toDepotId);
   }
 

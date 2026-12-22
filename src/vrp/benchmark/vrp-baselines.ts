@@ -119,10 +119,7 @@ export function solveClarkeWrightSavings(dataset: BenchmarkDataset): BenchmarkRu
   const { stops, vehicles, costMatrix } = dataset;
 
   // Determine maximum single-vehicle capacity per group (standard vs heavy)
-  const vanCap = Math.max(
-    0,
-    ...vehicles.filter(isVan).map((v) => Number(v.maxWeightKg)),
-  );
+  const vanCap = Math.max(0, ...vehicles.filter(isVan).map((v) => Number(v.maxWeightKg)));
   const maxAnyCap = Math.max(0, ...vehicles.map((v) => Number(v.maxWeightKg)));
   const maxAnyVol = Math.max(0, ...vehicles.map((v) => Number(v.maxVolumeM3 ?? 0)));
 

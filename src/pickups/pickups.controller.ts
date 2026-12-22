@@ -44,10 +44,7 @@ export class PickupsController {
    * Drivers available for first-mile pickup with real-time remaining weight/volume capacity and zone matching.
    */
   @Get('available-drivers')
-  findAvailableDrivers(
-    @Query() query: QueryAvailableDriversDto,
-    @CurrentUser() user: JwtPayload,
-  ) {
+  findAvailableDrivers(@Query() query: QueryAvailableDriversDto, @CurrentUser() user: JwtPayload) {
     const depotId = resolveEffectiveDepotId(user, query.depotId);
     return this.pickupsService.findAvailableDrivers({ ...query, depotId });
   }
@@ -118,11 +115,12 @@ export class PickupsController {
     @Body() dto: ConfirmOrderDto,
     @CurrentUser() user: JwtPayload,
   ) {
-    const pickupDepotId = resolveEffectiveDepotId(user, (dto as { pickupDepotId?: string }).pickupDepotId);
+    const pickupDepotId = resolveEffectiveDepotId(
+      user,
+      (dto as { pickupDepotId?: string }).pickupDepotId,
+    );
     const scopedDto =
-      user.role === UserRole.DISPATCHER && pickupDepotId
-        ? { ...dto, pickupDepotId }
-        : dto;
+      user.role === UserRole.DISPATCHER && pickupDepotId ? { ...dto, pickupDepotId } : dto;
     return this.pickupsService.confirmOrder(orderId, scopedDto, user);
   }
 

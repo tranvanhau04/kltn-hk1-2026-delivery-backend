@@ -1,9 +1,4 @@
-import {
-  PureCvrpDepot,
-  PureCvrpStop,
-  PureCvrpVehicle,
-  VRP_CONFIG,
-} from '../pure-cvrp.solver';
+import { PureCvrpDepot, PureCvrpStop, PureCvrpVehicle, VRP_CONFIG } from '../pure-cvrp.solver';
 import { CostMatrix } from '../strategies/distance-matrix.strategy.interface';
 
 export interface BenchmarkRoute {
@@ -83,9 +78,14 @@ export function isHeavy(s: PureCvrpStop): boolean {
   );
 }
 
-export function calcFuel(distKm: number, vehicle: PureCvrpVehicle): { liters: number; costVnd: number } {
+export function calcFuel(
+  distKm: number,
+  vehicle: PureCvrpVehicle,
+): { liters: number; costVnd: number } {
   const van = isVan(vehicle);
-  const rate = van ? VRP_CONFIG.VAN_FUEL_RATE_L_PER_100KM : VRP_CONFIG.MOTORBIKE_FUEL_RATE_L_PER_100KM;
+  const rate = van
+    ? VRP_CONFIG.VAN_FUEL_RATE_L_PER_100KM
+    : VRP_CONFIG.MOTORBIKE_FUEL_RATE_L_PER_100KM;
   const price = van ? VRP_CONFIG.DIESEL_PRICE_VND : VRP_CONFIG.GASOLINE_PRICE_VND;
   const liters = (distKm * rate) / 100;
   return { liters, costVnd: liters * price };

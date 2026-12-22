@@ -98,9 +98,7 @@ export function assertOrderHubAccess(
   if (mode === 'WRITE_PHYSICAL') {
     const physicalDepotId = order.currentDepotId ?? order.depotId ?? order.pickupDepotId ?? null;
     if (physicalDepotId !== assignedDepotId) {
-      throw new ForbiddenException(
-        'Đơn hàng hiện không nằm tại Hub bạn được phân công quản lý.',
-      );
+      throw new ForbiddenException('Đơn hàng hiện không nằm tại Hub bạn được phân công quản lý.');
     }
     return;
   }
@@ -132,7 +130,9 @@ export function assertTransferHubAccess(
   const assignedDepotId = resolveEffectiveDepotId(user)!;
 
   if (action === 'ORIGIN_ACTION' && transfer.fromDepotId !== assignedDepotId) {
-    throw new ForbiddenException('Chỉ điều phối viên tại Hub gửi mới có quyền thực hiện thao tác này.');
+    throw new ForbiddenException(
+      'Chỉ điều phối viên tại Hub gửi mới có quyền thực hiện thao tác này.',
+    );
   }
   if (action === 'DESTINATION_ACTION' && transfer.toDepotId !== assignedDepotId) {
     throw new ForbiddenException('Chỉ điều phối viên tại Hub nhận mới có quyền xác nhận hàng đến.');
@@ -142,6 +142,8 @@ export function assertTransferHubAccess(
     transfer.fromDepotId !== assignedDepotId &&
     transfer.toDepotId !== assignedDepotId
   ) {
-    throw new ForbiddenException('Bạn chỉ có quyền xem chuyến trung chuyển đi hoặc đến Hub của mình.');
+    throw new ForbiddenException(
+      'Bạn chỉ có quyền xem chuyến trung chuyển đi hoặc đến Hub của mình.',
+    );
   }
 }

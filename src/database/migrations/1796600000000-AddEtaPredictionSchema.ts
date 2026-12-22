@@ -94,7 +94,12 @@ export class AddEtaPredictionSchema1796600000000 implements MigrationInterface {
     if (await this.tableExists(queryRunner, 'eta_model_snapshots')) {
       await queryRunner.query(`DROP TABLE \`eta_model_snapshots\``);
     }
-    for (const col of ['eta_model_version', 'baseline_duration_min', 'predicted_eta_at', 'planned_eta_min']) {
+    for (const col of [
+      'eta_model_version',
+      'baseline_duration_min',
+      'predicted_eta_at',
+      'planned_eta_min',
+    ]) {
       if (await this.columnExists(queryRunner, 'stops', col)) {
         await queryRunner.query(`ALTER TABLE \`stops\` DROP COLUMN \`${col}\``);
       }
