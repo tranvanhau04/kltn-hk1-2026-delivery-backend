@@ -210,6 +210,9 @@ export class Order {
   @Column({ name: 'hub_arrived_at', type: 'timestamp', nullable: true })
   hubArrivedAt: Date | null;
 
+  @Column({ name: 'estimated_delivery_at', type: 'timestamp', nullable: true })
+  estimatedDeliveryAt: Date | null;
+
   @Column({
     name: 'service_type',
     type: 'varchar',

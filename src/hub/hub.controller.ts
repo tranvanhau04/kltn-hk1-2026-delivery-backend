@@ -7,6 +7,7 @@ import { HubService } from './hub.service';
 import { QueryHubPendingDto } from './dto/query-hub-pending.dto';
 import { ScanInboundDto } from './dto/scan-inbound.dto';
 import { SortReadyDto } from './dto/sort-ready.dto';
+import { assertOrderHubAccess, resolveEffectiveDepotId } from '../common/utils/hub-scope.util';
 
 @Controller('hub')
 @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
@@ -18,8 +19,9 @@ export class HubController {
    * Lists HANDOVER_PENDING pickup tasks, DROP_OFF_AT_HUB confirmed orders, and AT_HUB sorting orders.
    */
   @Get('pending-inbound')
-  getPendingInbound(@Query() query: QueryHubPendingDto) {
-    return this.hubService.getPendingInbound(query);
+  getPendingInbound(@Query() query: QueryHubPendingDto, @CurrentUser() user: JwtPayload) {
+    const hubId = resolveEffectiveDepotId(user, query.hubId);
+    return this.hubService.getPendingInbound({ ...query, hubId });
   }
 
   /**
@@ -27,8 +29,18 @@ export class HubController {
    * Fast lookup of a waybill for Hub inbound scan or VRP sorting.
    */
   @Get('lookup/:orderCode')
-  lookupOrder(@Param('orderCode') orderCode: string) {
-    return this.hubService.lookupOrderByCode(orderCode);
+  async lookupOrder(@Param('orderCode') orderCode: string, @CurrentUser() user: JwtPayload) {
+    const result = (await this.hubService.lookupOrderByCode(orderCode)) as {
+      order?: {
+        currentDepotId?: string | null;
+        depotId?: string | null;
+        pickupDepotId?: string | null;
+      };
+    };
+    if (result?.order) {
+      assertOrderHubAccess(user, result.order, 'READ');
+    }
+    return result;
   }
 
   /**
@@ -38,7 +50,8 @@ export class HubController {
   @Post('scan-inbound')
   @HttpCode(HttpStatus.OK)
   scanInbound(@Body() dto: ScanInboundDto, @CurrentUser() user: JwtPayload) {
-    return this.hubService.scanInbound(dto, user);
+    const hubId = resolveEffectiveDepotId(user, dto.hubId) ?? dto.hubId;
+    return this.hubService.scanInbound({ ...dto, hubId }, user);
   }
 
   /**
@@ -47,7 +60,9 @@ export class HubController {
    */
   @Post('sort-ready')
   @HttpCode(HttpStatus.OK)
-  sortReady(@Body() dto: SortReadyDto, @CurrentUser() user: JwtPayload) {
+  async sortReady(@Body() dto: SortReadyDto, @CurrentUser() user: JwtPayload) {
+    // Verify caller has access to the order's current physical Hub before sorting
+    resolveEffectiveDepotId(user);
     return this.hubService.sortReady(dto, user);
   }
 }

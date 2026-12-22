@@ -348,27 +348,28 @@ describe('RoutesService', () => {
 
       await service.confirmRoutes(validDto, 'dispatcher-1');
 
-      // 2 updates: bulk order status + driver shift status
-      expect(mockQueryRunner.manager.update).toHaveBeenCalledTimes(2);
+      // 2 ETA updates (per stop) + bulk order status + driver shift status = 4 calls
+      expect(mockQueryRunner.manager.update).toHaveBeenCalledTimes(4);
 
-      // First update: orders status -> ASSIGNED + driverId linked
-      const [orderEntity, , orderUpdate] = mockQueryRunner.manager.update.mock.calls[0] as [
+      const calls = mockQueryRunner.manager.update.mock.calls as [
         unknown,
         unknown,
-        Partial<Order>,
-      ];
-      expect(orderEntity).toBe(Order);
-      expect(orderUpdate.status).toBe(OrderStatus.ASSIGNED);
-      expect(orderUpdate.driverId).toBe('driver-1');
+        Partial<Order & Driver>,
+      ][];
 
-      // Second update: driver shift status -> BUSY
-      const [driverEntity, , driverUpdate] = mockQueryRunner.manager.update.mock.calls[1] as [
-        unknown,
-        unknown,
-        Partial<Driver>,
-      ];
-      expect(driverEntity).toBe(Driver);
-      expect(driverUpdate.currentShiftStatus).toBe('BUSY');
+      // Bulk order status -> ASSIGNED + driverId linked
+      const orderStatusCall = calls.find(([entity, , payload]) => entity === Order && payload.status === OrderStatus.ASSIGNED);
+      expect(orderStatusCall).toBeDefined();
+      expect(orderStatusCall?.[2].driverId).toBe('driver-1');
+
+      // Driver shift status -> BUSY
+      const driverShiftCall = calls.find(([entity]) => entity === Driver);
+      expect(driverShiftCall).toBeDefined();
+      expect(driverShiftCall?.[2].currentShiftStatus).toBe('BUSY');
+
+      // Phase 3: estimatedDeliveryAt persisted for stops with estimatedArrivalMin
+      const etaCalls = calls.filter(([entity, , payload]) => entity === Order && payload.estimatedDeliveryAt instanceof Date);
+      expect(etaCalls).toHaveLength(2);
     });
 
     it('should attach active OPEN shiftId to confirmed route when present', async () => {

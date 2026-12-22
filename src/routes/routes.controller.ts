@@ -17,6 +17,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { UserRole } from '../entities/user.entity';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { assertDepotAccess, resolveEffectiveDepotId } from '../common/utils/hub-scope.util';
 
 /**
  * Routes Controller — exposes route management APIs under /routes.
@@ -65,6 +66,9 @@ export class RoutesController {
   @HttpCode(HttpStatus.OK)
   @Roles(UserRole.DISPATCHER, UserRole.ADMIN)
   async confirm(@Body() dto: ConfirmRoutesDto, @CurrentUser() user: JwtPayload) {
+    for (const r of dto.routes ?? []) {
+      assertDepotAccess(user, r.depotId, 'tuyến giao hàng');
+    }
     this.logger.log(
       `POST /routes/confirm by dispatcher=${user?.sub}, routes=${dto.routes?.length ?? 0}`,
     );
@@ -78,8 +82,9 @@ export class RoutesController {
    */
   @Get()
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  async findAll(@Query() query: QueryRoutesDto) {
-    return this.routesService.findAll(query);
+  async findAll(@Query() query: QueryRoutesDto, @CurrentUser() user: JwtPayload) {
+    const depotId = resolveEffectiveDepotId(user, query.depotId);
+    return this.routesService.findAll({ ...query, depotId });
   }
 
   /**
@@ -130,6 +135,7 @@ export class RoutesController {
     @CurrentUser() user: JwtPayload,
   ) {
     const route = (await this.routesService.findById(id)) as {
+      depotId?: string;
       driverId?: string;
       driver?: { userId?: string } | null;
     };
@@ -137,6 +143,7 @@ export class RoutesController {
     if (user.role === UserRole.DRIVER && route && ownerDriverId !== user.sub) {
       throw new ForbiddenException('Bạn không có quyền xem lộ trình này');
     }
+    assertDepotAccess(user, route?.depotId, 'lộ trình');
     return route;
   }
 }

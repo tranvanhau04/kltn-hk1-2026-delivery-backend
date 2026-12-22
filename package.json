@@ -20,6 +20,8 @@
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "simulate:driver": "node scripts/simulate-driver-gps.js",
     "simulate:all": "node scripts/simulate-driver-gps.js --all",
+    "benchmark:vrp": "ts-node scripts/benchmark-vrp.ts",
+    "evaluate:eta": "ts-node scripts/evaluate-eta.ts",
     "typeorm": "typeorm-ts-node-commonjs -d src/database/data-source.ts",
     "migration:run": "typeorm-ts-node-commonjs migration:run -d src/database/data-source.ts",
     "migration:revert": "typeorm-ts-node-commonjs migration:revert -d src/database/data-source.ts",

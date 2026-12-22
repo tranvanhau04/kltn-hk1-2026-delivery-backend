@@ -23,6 +23,7 @@ import { QueryHubPendingDto } from './dto/query-hub-pending.dto';
 import { ScanInboundDto } from './dto/scan-inbound.dto';
 import { SortReadyDto } from './dto/sort-ready.dto';
 import { isPointInGeoJson } from '../common/utils/geojson-zone.util';
+import { assertOrderHubAccess } from '../common/utils/hub-scope.util';
 
 export type HubLookupActionHint =
   'READY_FOR_INBOUND' | 'READY_FOR_SORT' | 'NOT_HANDED_OVER' | 'ALREADY_SORTED' | 'NOT_ELIGIBLE';
@@ -557,6 +558,7 @@ export class HubService {
       if (!order) {
         throw new NotFoundException(`Không tìm thấy đơn hàng với id=${dto.orderId}`);
       }
+      assertOrderHubAccess(user, order, 'WRITE_PHYSICAL');
 
       if (order.status !== OrderStatus.AT_HUB) {
         throw new ConflictException(

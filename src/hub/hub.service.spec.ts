@@ -143,7 +143,10 @@ describe('HubService (Unit)', () => {
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce(deliveryDepot);
 
-    const res = await service.sortReady({ orderId: 'ord-1', deliveryDepotId: 'hub-1' }, dispatcher);
+    const res = await service.sortReady(
+      { orderId: 'ord-1', deliveryDepotId: 'hub-1' },
+      { ...dispatcher, depotId: 'hub-1' },
+    );
 
     expect(res.success).toBe(true);
     expect(res.requiresTransfer).toBe(false);
@@ -174,7 +177,7 @@ describe('HubService (Unit)', () => {
 
     const res = await service.sortReady(
       { orderId: 'ord-2', deliveryDepotId: 'hub-hn' },
-      dispatcher,
+      { ...dispatcher, depotId: 'hub-hcm' },
     );
 
     expect(res.success).toBe(true);

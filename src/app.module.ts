@@ -33,6 +33,8 @@ import { PickupsModule } from './pickups/pickups.module';
 import { HubModule } from './hub/hub.module';
 import { SettlementsModule } from './settlements/settlements.module';
 import { TransfersModule } from './transfers/transfers.module';
+import { EtaModule } from './eta/eta.module';
+import { PaymentsModule } from './payments/payments.module';
 
 @Module({
   imports: [
@@ -138,6 +140,8 @@ import { TransfersModule } from './transfers/transfers.module';
     HubModule,
     SettlementsModule,
     TransfersModule,
+    EtaModule,
+    PaymentsModule,
   ],
   controllers: [AppController],
   providers: [

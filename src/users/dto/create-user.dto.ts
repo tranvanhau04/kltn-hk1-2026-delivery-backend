@@ -45,4 +45,12 @@ export class CreateUserDto {
     message: `Role must be one of: ${Object.values(UserRole).join(', ')}`,
   })
   role: UserRole;
+
+  @IsOptional()
+  @IsString({ message: 'depotId must be a string' })
+  @MaxLength(36, { message: 'depotId must not exceed 36 characters' })
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' && value.trim() ? value.trim() : null,
+  )
+  depotId?: string | null;
 }
