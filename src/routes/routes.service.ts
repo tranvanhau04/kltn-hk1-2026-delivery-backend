@@ -23,6 +23,8 @@ import { OrderStatusHistory } from '../entities/order-status-history.entity';
 import { ProofOfDelivery } from '../entities/proof-of-delivery.entity';
 import { HubTransferItem } from '../entities/hub-transfer-item.entity';
 import { TrackingGateway } from '../tracking/tracking.gateway';
+import { EtaService } from '../eta/eta.service';
+import { isVietnamRushHour } from '../eta/eta-regression.model';
 import {
   ConfirmRouteDto,
   ConfirmRoutesDto,
@@ -69,6 +71,7 @@ export class RoutesService {
     @Optional()
     @Inject(CACHE_MANAGER)
     private readonly cacheManager?: Cache,
+    @Optional() private readonly etaService?: EtaService,
   ) {}
 
   private async invalidateDashboardCache(): Promise<void> {
@@ -155,6 +158,7 @@ export class RoutesService {
         lock: { mode: 'pessimistic_write' },
       });
       const orderMap = new Map(existingOrders.map((o) => [o.id, o]));
+      let lockedDriverMap = new Map<string, Driver>();
 
       // Check for missing order IDs
       const missingIds = uniqueOrderIds.filter((id) => !orderMap.has(id));
@@ -191,7 +195,7 @@ export class RoutesService {
           .where('driver.userId IN (:...ids)', { ids: uniqueDriverIds })
           .orderBy('driver.userId', 'ASC')
           .getMany();
-        const lockedDriverMap = new Map(lockedDrivers.map((d) => [d.userId, d]));
+        lockedDriverMap = new Map(lockedDrivers.map((d) => [d.userId, d]));
         for (const driverId of uniqueDriverIds) {
           const drv = lockedDriverMap.get(driverId);
           if (!drv) {
@@ -256,10 +260,40 @@ export class RoutesService {
         });
         const driverName = driverUser?.fullName ?? r.driverId;
 
-        // 4. Bulk INSERT stops in sequence order (persisting planned ETA for later MAE/RMSE evaluation)
+        // 4. Bulk INSERT stops in sequence order (predicting ETA via EtaService + persisting for evaluation)
         const sortedStops = [...r.stops].sort((a, b) => a.sequenceNo - b.sequenceNo);
         const dayStartUtc = new Date(`${today}T00:00:00.000Z`);
-        const stopRows = sortedStops.map((s) => {
+        const routeDriver = lockedDriverMap.get(r.driverId);
+        const isVanVehicle =
+          Boolean(routeDriver) &&
+          (Number(routeDriver!.maxWeightKg) >= 500 ||
+            (routeDriver!.vehicleType ?? '').toUpperCase().includes('VAN') ||
+            (routeDriver!.vehicleType ?? '').toUpperCase().includes('TRUCK'));
+        const avgLegDistanceKm =
+          sortedStops.length > 0
+            ? Math.max(0.5, Number(r.totalDistanceKm || 0) / sortedStops.length)
+            : 2;
+        const firstStopMin =
+          sortedStops[0] &&
+          typeof sortedStops[0].estimatedArrivalMin === 'number' &&
+          Number.isFinite(sortedStops[0].estimatedArrivalMin)
+            ? sortedStops[0].estimatedArrivalMin
+            : 8 * 60;
+        const routeDepartureAt = new Date(dayStartUtc.getTime() + (firstStopMin - 7 * 60) * 60_000);
+        const stopRows: Array<{
+          id: string;
+          routeId: string;
+          orderId: string;
+          sequenceNo: number;
+          status: string;
+          arrivedAt: Date | null;
+          plannedEtaMin: number | null;
+          baselineDurationMin: number | null;
+          predictedEtaAt: Date | null;
+          etaModelVersion: string | null;
+        }> = [];
+
+        for (const s of sortedStops) {
           const ord = orderMap.get(s.orderId);
           if (ord && ord.depotId && ord.depotId !== r.depotId) {
             throw new BadRequestException('Đơn hàng không thuộc quyền quản lý của Kho hiện tại');
@@ -268,12 +302,33 @@ export class RoutesService {
             typeof s.estimatedArrivalMin === 'number' && Number.isFinite(s.estimatedArrivalMin)
               ? Math.round(s.estimatedArrivalMin)
               : null;
-          // Convert ICT minutes-from-midnight (UTC+7) to UTC timestamp
-          const predictedEtaAt =
+          // Baseline duration from route start (minutes) for feature extraction & error tracking
+          const baselineDurationMin =
+            plannedEtaMin !== null
+              ? Math.max(5, Math.round(plannedEtaMin - firstStopMin + 8))
+              : null;
+
+          let predictedEtaAt: Date | null =
             plannedEtaMin !== null
               ? new Date(dayStartUtc.getTime() + (plannedEtaMin - 7 * 60) * 60_000)
               : null;
-          return {
+          let etaModelVersion: string | null = plannedEtaMin !== null ? 'vrp-baseline-v1' : null;
+
+          if (this.etaService && baselineDurationMin !== null) {
+            const etaPrediction = await this.etaService.predictEta(routeDepartureAt, {
+              baselineDurationMin,
+              distanceKm: avgLegDistanceKm,
+              sequenceNo: s.sequenceNo,
+              isRushHour: isVietnamRushHour(routeDepartureAt),
+              isWeekend: routeDepartureAt.getUTCDay() === 0 || routeDepartureAt.getUTCDay() === 6,
+              isVan: isVanVehicle,
+              weightKg: Number(ord?.weightKg ?? 2),
+            });
+            predictedEtaAt = etaPrediction.etaAt;
+            etaModelVersion = etaPrediction.modelVersion;
+          }
+
+          stopRows.push({
             id: crypto.randomUUID(),
             routeId,
             orderId: s.orderId,
@@ -281,10 +336,11 @@ export class RoutesService {
             status: 'PENDING',
             arrivedAt: null,
             plannedEtaMin,
+            baselineDurationMin,
             predictedEtaAt,
-            etaModelVersion: plannedEtaMin !== null ? 'vrp-baseline-v1' : null,
-          };
-        });
+            etaModelVersion,
+          });
+        }
         if (stopRows.length > 0) {
           await queryRunner.manager.insert(Stop, stopRows);
         }

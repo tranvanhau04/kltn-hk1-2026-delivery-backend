@@ -291,12 +291,62 @@ export class EtaService {
   async getMetrics() {
     const active = await this.getActiveSnapshot();
     const recentSnapshots = this.snapshotRepo
-      ? await this.snapshotRepo.find({ order: { createdAt: 'DESC' }, take: 5 }).catch(() => [])
+      ? await this.snapshotRepo.find({ order: { createdAt: 'DESC' }, take: 10 }).catch(() => [])
       : [];
 
     const availableSamples = await this.stopRepo
       ?.count({ where: { status: 'COMPLETED' } })
       .catch(() => 0);
+
+    // Build predicted vs actual ETA comparison rows from completed stops
+    const comparedStops = this.stopRepo
+      ? await this.stopRepo
+          .createQueryBuilder('stop')
+          .leftJoinAndSelect('stop.order', 'order')
+          .where('stop.status = :status', { status: 'COMPLETED' })
+          .andWhere('stop.arrivedAt IS NOT NULL')
+          .andWhere('stop.predictedEtaAt IS NOT NULL')
+          .orderBy('stop.arrivedAt', 'DESC')
+          .take(20)
+          .getMany()
+          .catch(() => [])
+      : [];
+
+    const recentComparisons = comparedStops
+      .map((s) => {
+        const predictedAt = s.predictedEtaAt ? new Date(s.predictedEtaAt) : null;
+        const arrivedAt = s.arrivedAt ? new Date(s.arrivedAt) : null;
+        const errorMin =
+          predictedAt && arrivedAt
+            ? Math.round(((arrivedAt.getTime() - predictedAt.getTime()) / 60_000) * 10) / 10
+            : null;
+        return {
+          stopId: s.id,
+          orderId: s.orderId,
+          orderCode: s.order?.code ?? s.orderId.slice(0, 8),
+          sequenceNo: s.sequenceNo,
+          etaModelVersion: s.etaModelVersion ?? 'baseline-v1',
+          baselineDurationMin:
+            s.baselineDurationMin !== null && s.baselineDurationMin !== undefined
+              ? Number(s.baselineDurationMin)
+              : null,
+          predictedEtaAt: predictedAt?.toISOString() ?? null,
+          arrivedAt: arrivedAt?.toISOString() ?? null,
+          errorMin,
+        };
+      })
+      .filter((r) => r.errorMin !== null && Math.abs(r.errorMin) <= 1440);
+
+    const absErrors = recentComparisons.map((r) => Math.abs(r.errorMin as number));
+    const liveMaeMin =
+      absErrors.length > 0
+        ? Math.round((absErrors.reduce((a, b) => a + b, 0) / absErrors.length) * 100) / 100
+        : null;
+    const liveRmseMin =
+      absErrors.length > 0
+        ? Math.round(Math.sqrt(absErrors.reduce((a, b) => a + b * b, 0) / absErrors.length) * 100) /
+          100
+        : null;
 
     return {
       dataSufficient: (availableSamples ?? 0) >= ETA_MIN_REAL_SAMPLES,
@@ -324,17 +374,29 @@ export class EtaService {
             notes:
               'Chưa có mô hình hồi quy được kích hoạt; đang dùng ước tính baseline (OSRM/Haversine + thời gian phục vụ cố định 8 phút/điểm).',
           },
+      liveEvaluation: {
+        comparedCount: recentComparisons.length,
+        maeMin: liveMaeMin,
+        rmseMin: liveRmseMin,
+      },
       recentSnapshots: recentSnapshots.map((s) => ({
         id: s.id,
         modelVersion: s.modelVersion,
         modelType: s.modelType,
         isActive: s.isActive,
         sampleCount: s.sampleCount,
+        trainSamples: s.trainSamples,
+        testSamples: s.testSamples,
         maeMin: s.maeMin !== null ? Number(s.maeMin) : null,
         rmseMin: s.rmseMin !== null ? Number(s.rmseMin) : null,
         mapePct: s.mapePct !== null ? Number(s.mapePct) : null,
+        baselineMaeMin: s.baselineMaeMin !== null ? Number(s.baselineMaeMin) : null,
+        baselineRmseMin: s.baselineRmseMin !== null ? Number(s.baselineRmseMin) : null,
+        baselineMapePct: s.baselineMapePct !== null ? Number(s.baselineMapePct) : null,
+        notes: s.notes,
         createdAt: s.createdAt,
       })),
+      recentComparisons,
     };
   }
 }
