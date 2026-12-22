@@ -8,6 +8,7 @@ import { TransfersService } from './transfers.service';
 import { CreateTransferDto } from './dto/create-transfer.dto';
 import { QueryTransfersDto } from './dto/query-transfers.dto';
 import { TransferActionDto } from './dto/transfer-action.dto';
+import { assertTransferHubAccess, resolveEffectiveDepotId } from '../common/utils/hub-scope.util';
 
 @Controller('transfers')
 @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
@@ -20,10 +21,13 @@ export class TransfersController {
    */
   @Get('pending-groups')
   getPendingGroups(
-    @Query('fromDepotId') fromDepotId?: string,
-    @Query('toDepotId') toDepotId?: string,
+    @Query('fromDepotId') fromDepotId: string | undefined,
+    @Query('toDepotId') toDepotId: string | undefined,
+    @CurrentUser() user: JwtPayload,
   ) {
-    return this.transfersService.getPendingGroups(fromDepotId, toDepotId);
+    const effectiveFrom =
+      user.role === UserRole.DISPATCHER ? resolveEffectiveDepotId(user, fromDepotId) : fromDepotId;
+    return this.transfersService.getPendingGroups(effectiveFrom, toDepotId);
   }
 
   /**
@@ -31,7 +35,21 @@ export class TransfersController {
    * List hub transfers with filters and status counts.
    */
   @Get()
-  findAll(@Query() query: QueryTransfersDto) {
+  findAll(@Query() query: QueryTransfersDto, @CurrentUser() user: JwtPayload) {
+    if (user.role === UserRole.DISPATCHER) {
+      const assignedDepotId = resolveEffectiveDepotId(user)!;
+      if (
+        query.fromDepotId &&
+        query.fromDepotId !== assignedDepotId &&
+        query.toDepotId &&
+        query.toDepotId !== assignedDepotId
+      ) {
+        resolveEffectiveDepotId(user, query.fromDepotId);
+      }
+      if (!query.fromDepotId && !query.toDepotId) {
+        return this.transfersService.findAll({ ...query, fromDepotId: assignedDepotId });
+      }
+    }
     return this.transfersService.findAll(query);
   }
 
@@ -40,8 +58,13 @@ export class TransfersController {
    * Detailed hub transfer manifest including orders.
    */
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.transfersService.findOne(id);
+  async findOne(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    const transfer = (await this.transfersService.findOne(id)) as {
+      fromDepotId: string;
+      toDepotId: string;
+    };
+    assertTransferHubAccess(user, transfer, 'VIEW');
+    return transfer;
   }
 
   /**
@@ -52,7 +75,8 @@ export class TransfersController {
   @Throttle({ default: { limit: 20, ttl: 60000 } })
   @HttpCode(HttpStatus.CREATED)
   create(@Body() dto: CreateTransferDto, @CurrentUser() user: JwtPayload) {
-    return this.transfersService.create(dto, user);
+    const fromDepotId = resolveEffectiveDepotId(user, dto.fromDepotId) ?? dto.fromDepotId;
+    return this.transfersService.create({ ...dto, fromDepotId }, user);
   }
 
   /**
@@ -61,7 +85,18 @@ export class TransfersController {
    */
   @Post(':id/dispatch')
   @HttpCode(HttpStatus.OK)
-  dispatch(@Param('id') id: string, @Body() dto: TransferActionDto) {
+  async dispatch(
+    @Param('id') id: string,
+    @Body() dto: TransferActionDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    if (user.role === UserRole.DISPATCHER) {
+      const transfer = (await this.transfersService.findOne(id)) as {
+        fromDepotId: string;
+        toDepotId: string;
+      };
+      assertTransferHubAccess(user, transfer, 'ORIGIN_ACTION');
+    }
     return this.transfersService.dispatch(id, dto);
   }
 
@@ -71,7 +106,18 @@ export class TransfersController {
    */
   @Post(':id/arrive')
   @HttpCode(HttpStatus.OK)
-  arrive(@Param('id') id: string, @Body() dto: TransferActionDto) {
+  async arrive(
+    @Param('id') id: string,
+    @Body() dto: TransferActionDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    if (user.role === UserRole.DISPATCHER) {
+      const transfer = (await this.transfersService.findOne(id)) as {
+        fromDepotId: string;
+        toDepotId: string;
+      };
+      assertTransferHubAccess(user, transfer, 'DESTINATION_ACTION');
+    }
     return this.transfersService.arrive(id, dto);
   }
 
@@ -81,7 +127,18 @@ export class TransfersController {
    */
   @Post(':id/cancel')
   @HttpCode(HttpStatus.OK)
-  cancel(@Param('id') id: string, @Body() dto: TransferActionDto) {
+  async cancel(
+    @Param('id') id: string,
+    @Body() dto: TransferActionDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    if (user.role === UserRole.DISPATCHER) {
+      const transfer = (await this.transfersService.findOne(id)) as {
+        fromDepotId: string;
+        toDepotId: string;
+      };
+      assertTransferHubAccess(user, transfer, 'ORIGIN_ACTION');
+    }
     return this.transfersService.cancel(id, dto);
   }
 }

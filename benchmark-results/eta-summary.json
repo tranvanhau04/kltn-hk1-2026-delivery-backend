@@ -1,0 +1,26 @@
+{
+  "mode": "SIMULATION",
+  "train": 320,
+  "test": 80,
+  "baselineMetrics": {
+    "sampleCount": 80,
+    "maeMin": 21.18,
+    "rmseMin": 25.86,
+    "mapePct": 20.43,
+    "within15MinPct": 40
+  },
+  "ridgeMetrics": {
+    "sampleCount": 80,
+    "maeMin": 5.29,
+    "rmseMin": 7.1,
+    "mapePct": 6.94,
+    "within15MinPct": 96.25
+  },
+  "weightedMetrics": {
+    "sampleCount": 80,
+    "maeMin": 5.01,
+    "rmseMin": 6.77,
+    "mapePct": 6.91,
+    "within15MinPct": 95
+  }
+}

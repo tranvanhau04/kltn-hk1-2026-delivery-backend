@@ -34,6 +34,7 @@ export interface PublicTrackingResponse {
   };
   createdAt: Date;
   updatedAt: Date;
+  estimatedDeliveryAt: Date | null;
   timeline: PublicTrackingTimelineItem[];
 }
 
@@ -247,6 +248,7 @@ export class PublicTrackingService {
       },
       createdAt: order.createdAt,
       updatedAt: order.updatedAt,
+      estimatedDeliveryAt: order.estimatedDeliveryAt ?? null,
       timeline: histories.map((h) => {
         const meta = this.getStatusMeta(h.status);
         const isTransferMilestone =

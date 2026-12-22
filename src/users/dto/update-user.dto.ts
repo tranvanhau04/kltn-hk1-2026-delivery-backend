@@ -20,4 +20,12 @@ export class UpdateUserDto {
     typeof value === 'string' ? value.trim() : undefined,
   )
   phone?: string;
+
+  @IsOptional()
+  @IsString({ message: 'depotId must be a string' })
+  @MaxLength(36, { message: 'depotId must not exceed 36 characters' })
+  @Transform(({ value }: { value: unknown }) =>
+    value === null ? null : typeof value === 'string' && value.trim() ? value.trim() : undefined,
+  )
+  depotId?: string | null;
 }

@@ -33,6 +33,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { UserRole } from '../entities/user.entity';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { resolveEffectiveDepotId } from '../common/utils/hub-scope.util';
 
 @Controller('drivers')
 @Roles(UserRole.ADMIN, UserRole.DISPATCHER, UserRole.DRIVER)
@@ -52,8 +53,13 @@ export class DriversController {
 
   @Get('all')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  findAllUnpaginated(): Promise<Driver[]> {
-    return this.driversService.findAllUnpaginated();
+  async findAllUnpaginated(@CurrentUser() currentUser: JwtPayload): Promise<Driver[]> {
+    const drivers = await this.driversService.findAllUnpaginated();
+    if (currentUser.role === UserRole.DISPATCHER) {
+      const effectiveHubId = resolveEffectiveDepotId(currentUser);
+      return drivers.filter((d) => d.depotId === effectiveHubId);
+    }
+    return drivers;
   }
 
   /**
@@ -199,8 +205,9 @@ export class DriversController {
    */
   @Get()
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  findAll(@Query() query: QueryDriverDto) {
-    return this.driversService.findAll(query);
+  findAll(@Query() query: QueryDriverDto, @CurrentUser() currentUser: JwtPayload) {
+    const hubId = resolveEffectiveDepotId(currentUser, query.hubId);
+    return this.driversService.findAll({ ...query, hubId });
   }
 
   /**

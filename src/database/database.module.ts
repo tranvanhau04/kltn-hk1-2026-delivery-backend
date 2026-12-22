@@ -22,6 +22,8 @@ import { CodPayoutItem } from '../entities/cod-payout-item.entity';
 import { ShopDebtLedger } from '../entities/shop-debt-ledger.entity';
 import { HubTransfer } from '../entities/hub-transfer.entity';
 import { HubTransferItem } from '../entities/hub-transfer-item.entity';
+import { EtaModelSnapshot } from '../entities/eta-model-snapshot.entity';
+import { BankTransaction } from '../entities/bank-transaction.entity';
 
 @Module({
   imports: [
@@ -55,6 +57,8 @@ import { HubTransferItem } from '../entities/hub-transfer-item.entity';
         ShopDebtLedger,
         HubTransfer,
         HubTransferItem,
+        EtaModelSnapshot,
+        BankTransaction,
       ],
       synchronize: false, // schema already created by init.sql
       logging: false,

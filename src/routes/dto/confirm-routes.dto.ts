@@ -99,6 +99,11 @@ export class QueryRoutesDto {
   @IsOptional()
   @IsString()
   @MaxLength(64)
+  depotId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
   driverId?: string;
 
   @IsOptional()

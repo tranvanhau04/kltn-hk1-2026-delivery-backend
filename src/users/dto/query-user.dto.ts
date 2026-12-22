@@ -31,4 +31,8 @@ export class QueryUserDto {
     message: `Status filter must be one of: ${Object.values(UserStatus).join(', ')}`,
   })
   status?: UserStatus;
+
+  @IsOptional()
+  @IsString({ message: 'depotId filter must be a string' })
+  depotId?: string;
 }

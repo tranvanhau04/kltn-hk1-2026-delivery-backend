@@ -48,6 +48,7 @@ export class AuthService {
       email: user.email ?? null,
       phone: user.phone,
       role: user.role,
+      depotId: user.depotId ?? null,
       status: user.status,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
@@ -60,6 +61,7 @@ export class AuthService {
       email: user.email ?? null,
       phone: user.phone,
       role: user.role,
+      depotId: user.depotId ?? null,
       type: 'access',
     };
 
@@ -68,6 +70,7 @@ export class AuthService {
       email: user.email ?? null,
       phone: user.phone,
       role: user.role,
+      depotId: user.depotId ?? null,
       type: 'refresh',
     };
 

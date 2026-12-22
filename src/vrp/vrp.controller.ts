@@ -27,6 +27,7 @@ import { ZoneDriver } from '../entities/zone-driver.entity';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { assertDepotAccess, resolveEffectiveDepotId } from '../common/utils/hub-scope.util';
 
 /**
  * VRP Controller — exposes the VRP optimization + confirmation workflow.
@@ -52,6 +53,18 @@ export class VrpController {
   ) {}
 
   /**
+   * Resolves the caller's authoritative depot scope from DB (for DISPATCHER)
+   * so admin hub reassignments take effect immediately without waiting for JWT refresh.
+   */
+  private async getScopedUser(user: JwtPayload): Promise<JwtPayload> {
+    if (user?.role !== UserRole.DISPATCHER || !user.sub) {
+      return user;
+    }
+    const dbUser = await this.userRepo.findOne({ where: { id: user.sub } });
+    return dbUser ? { ...user, depotId: dbUser.depotId ?? null } : user;
+  }
+
+  /**
    * POST /vrp/optimize
    * Runs the CVRP + 2-opt + VRPTW solver.
    * Returns proposed routes WITHOUT persisting to the database.
@@ -66,14 +79,16 @@ export class VrpController {
     @Body() dto: OptimizeVrpDto,
     @CurrentUser() user: JwtPayload,
   ): Promise<VrpSolutionResult> {
-    if (!dto.depotId) {
+    const scopedUser = await this.getScopedUser(user);
+    const effectiveDepotId = resolveEffectiveDepotId(scopedUser, dto.depotId);
+    if (!effectiveDepotId) {
       throw new BadRequestException('depotId (Hub) is required for VRP optimization');
     }
 
-    const depot = await this.depotRepo.findOne({ where: { id: dto.depotId } });
+    const depot = await this.depotRepo.findOne({ where: { id: effectiveDepotId } });
 
     if (!depot) {
-      throw new BadRequestException(`Không tìm thấy Hub với ID: ${dto.depotId}`);
+      throw new BadRequestException(`Không tìm thấy Hub với ID: ${effectiveDepotId}`);
     }
 
     // Physical Hub + Status filter: orders must be NEW/RESCHEDULED AND physically present at this depot
@@ -204,6 +219,10 @@ export class VrpController {
   @HttpCode(HttpStatus.OK)
   @Roles(UserRole.DISPATCHER, UserRole.ADMIN)
   async confirm(@Body() dto: ConfirmRoutesDto, @CurrentUser() user: JwtPayload) {
+    const scopedUser = await this.getScopedUser(user);
+    for (const r of dto.routes ?? []) {
+      assertDepotAccess(scopedUser, r.depotId, 'tuyến giao hàng');
+    }
     this.logger.log(`Confirm request: dispatcher=${user?.sub}, routes=${dto.routes?.length ?? 0}`);
     return this.routesService.confirmRoutes(dto, user?.sub);
   }
@@ -213,8 +232,10 @@ export class VrpController {
    * List all routes (proxy to RoutesService).
    */
   @Get('routes')
-  async listRoutes(@Query() query: QueryRoutesDto) {
-    return this.routesService.findAll(query);
+  async listRoutes(@Query() query: QueryRoutesDto, @CurrentUser() user: JwtPayload) {
+    const scopedUser = await this.getScopedUser(user);
+    const depotId = resolveEffectiveDepotId(scopedUser, query.depotId);
+    return this.routesService.findAll({ ...query, depotId });
   }
 
   /**
@@ -222,7 +243,13 @@ export class VrpController {
    * Get route detail (proxy to RoutesService).
    */
   @Get('routes/:id')
-  async getRoute(@Param('id', new ParseUUIDPipe({ version: '4', optional: true })) id: string) {
-    return this.routesService.findById(id);
+  async getRoute(
+    @Param('id', new ParseUUIDPipe({ version: '4', optional: true })) id: string,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    const scopedUser = await this.getScopedUser(user);
+    const route = (await this.routesService.findById(id)) as { depotId?: string };
+    assertDepotAccess(scopedUser, route?.depotId, 'lộ trình');
+    return route;
   }
 }

@@ -29,6 +29,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { UserRole } from '../entities/user.entity';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { assertOrderHubAccess, resolveEffectiveDepotId } from '../common/utils/hub-scope.util';
 
 const EXCEL_UPLOAD_LIMIT_BYTES = 10 * 1024 * 1024; // 10MB
 
@@ -43,22 +44,29 @@ export class OrdersController {
   @Post()
   @Throttle({ default: { limit: 30, ttl: 60000 } })
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  create(@Body() dto: CreateOrderDto) {
-    return this.ordersService.create(dto);
+  create(@Body() dto: CreateOrderDto, @CurrentUser() user: JwtPayload) {
+    const depotId = resolveEffectiveDepotId(user, dto.depotId);
+    return this.ordersService.create({ ...dto, ...(depotId ? { depotId } : {}) });
   }
 
   /** GET /api/orders — all orders */
   @Get()
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  findAll(@Query() query: QueryOrderDto) {
-    return this.ordersService.findAll(query);
+  findAll(@Query() query: QueryOrderDto, @CurrentUser() user: JwtPayload) {
+    const hubId = resolveEffectiveDepotId(user, query.hubId);
+    return this.ordersService.findAll({ ...query, hubId });
   }
 
   /** GET /api/orders/pool — unassigned NEW orders for VRP */
   @Get('pool')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  findPool(@Query('hubId') hubId?: string, @Query('regionId') regionId?: string): Promise<Order[]> {
-    return this.ordersService.findPool(hubId, regionId);
+  findPool(
+    @Query('hubId') hubId: string | undefined,
+    @Query('regionId') regionId: string | undefined,
+    @CurrentUser() user: JwtPayload,
+  ): Promise<Order[]> {
+    const effectiveHubId = resolveEffectiveDepotId(user, hubId);
+    return this.ordersService.findPool(effectiveHubId, regionId);
   }
 
   /**
@@ -80,15 +88,22 @@ export class OrdersController {
   /** GET /api/orders/stats/counts — returns order counts grouped by status */
   @Get('stats/counts')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  getStatusCounts(@Query('hubId') hubId?: string, @Query('regionId') regionId?: string) {
-    return this.ordersService.getStatusCounts(hubId, regionId);
+  getStatusCounts(
+    @Query('hubId') hubId: string | undefined,
+    @Query('regionId') regionId: string | undefined,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    const effectiveHubId = resolveEffectiveDepotId(user, hubId);
+    return this.ordersService.getStatusCounts(effectiveHubId, regionId);
   }
 
   /** GET /api/orders/:id — single order detail */
   @Get(':id')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  findOne(@Param('id') id: string): Promise<Order> {
-    return this.ordersService.findById(id);
+  async findOne(@Param('id') id: string, @CurrentUser() user: JwtPayload): Promise<Order> {
+    const order = await this.ordersService.findById(id);
+    assertOrderHubAccess(user, order, 'READ');
+    return order;
   }
 
   /** GET /api/orders/:id/pod — fetch POD proof for an order */
@@ -105,7 +120,15 @@ export class OrdersController {
    */
   @Patch(':id/coordinates')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  updateCoordinates(@Param('id') id: string, @Body() dto: UpdateCoordinatesDto): Promise<Order> {
+  async updateCoordinates(
+    @Param('id') id: string,
+    @Body() dto: UpdateCoordinatesDto,
+    @CurrentUser() user: JwtPayload,
+  ): Promise<Order> {
+    if (user.role === UserRole.DISPATCHER) {
+      const order = await this.ordersService.findById(id);
+      assertOrderHubAccess(user, order, 'READ');
+    }
     return this.ordersService.updateCoordinates(id, dto);
   }
 
@@ -115,7 +138,15 @@ export class OrdersController {
    */
   @Patch(':id')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  update(@Param('id') id: string, @Body() dto: UpdateOrderDto): Promise<Order> {
+  async update(
+    @Param('id') id: string,
+    @Body() dto: UpdateOrderDto,
+    @CurrentUser() user: JwtPayload,
+  ): Promise<Order> {
+    if (user.role === UserRole.DISPATCHER) {
+      const order = await this.ordersService.findById(id);
+      assertOrderHubAccess(user, order, 'READ');
+    }
     return this.ordersService.update(id, dto);
   }
 
@@ -126,7 +157,15 @@ export class OrdersController {
    */
   @Patch(':id/status')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  updateStatus(@Param('id') id: string, @Body() dto: UpdateOrderStatusDto): Promise<Order> {
+  async updateStatus(
+    @Param('id') id: string,
+    @Body() dto: UpdateOrderStatusDto,
+    @CurrentUser() user: JwtPayload,
+  ): Promise<Order> {
+    if (user.role === UserRole.DISPATCHER) {
+      const order = await this.ordersService.findById(id);
+      assertOrderHubAccess(user, order, 'WRITE_PHYSICAL');
+    }
     return this.ordersService.updateStatus(id, dto.status, dto.note, dto.driverId);
   }
 
@@ -136,11 +175,15 @@ export class OrdersController {
    */
   @Post(':id/return/start')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  startReturn(
+  async startReturn(
     @Param('id') id: string,
     @Body() dto: StartReturnDto,
     @CurrentUser() user: JwtPayload,
   ): Promise<Order> {
+    if (user.role === UserRole.DISPATCHER) {
+      const order = await this.ordersService.findById(id);
+      assertOrderHubAccess(user, order, 'WRITE_PHYSICAL');
+    }
     return this.ordersService.startReturn(id, dto, user);
   }
 
@@ -150,11 +193,15 @@ export class OrdersController {
    */
   @Post(':id/return/complete')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  completeReturn(
+  async completeReturn(
     @Param('id') id: string,
     @Body() dto: CompleteReturnDto,
     @CurrentUser() user: JwtPayload,
   ): Promise<Order> {
+    if (user.role === UserRole.DISPATCHER) {
+      const order = await this.ordersService.findById(id);
+      assertOrderHubAccess(user, order, 'WRITE_PHYSICAL');
+    }
     return this.ordersService.completeReturn(id, dto, user);
   }
 
@@ -164,7 +211,15 @@ export class OrdersController {
    */
   @Patch(':id/assign')
   @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
-  assignDriver(@Param('id') id: string, @Body() dto: AssignDriverDto): Promise<Order> {
+  async assignDriver(
+    @Param('id') id: string,
+    @Body() dto: AssignDriverDto,
+    @CurrentUser() user: JwtPayload,
+  ): Promise<Order> {
+    if (user.role === UserRole.DISPATCHER) {
+      const order = await this.ordersService.findById(id);
+      assertOrderHubAccess(user, order, 'WRITE_PHYSICAL');
+    }
     return this.ordersService.assignDriver(id, dto.driverId, dto.note);
   }
 

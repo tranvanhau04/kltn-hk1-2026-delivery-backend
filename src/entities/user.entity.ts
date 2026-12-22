@@ -1,6 +1,7 @@
-import { Entity, Column, PrimaryColumn, Index, OneToMany } from 'typeorm';
+import { Entity, Column, PrimaryColumn, Index, OneToMany, ManyToOne, JoinColumn } from 'typeorm';
 import { Order } from './order.entity';
 import { CustomerAddress } from './customer-address.entity';
+import { Depot } from './depot.entity';
 
 export enum UserRole {
   ADMIN = 'ADMIN',
@@ -39,6 +40,18 @@ export class User {
 
   @Column({ name: 'role', type: 'varchar', length: 20 })
   role: UserRole;
+
+  /**
+   * Assigned Hub (Depot) for hub-scoped DISPATCHER accounts (1 Dispatcher = 1 Hub).
+   * NULL for ADMIN (global access), DRIVER (uses drivers.depot_id), and CUSTOMER.
+   */
+  @Index('idx_users_depot_id')
+  @Column({ name: 'depot_id', type: 'varchar', length: 36, nullable: true })
+  depotId: string | null;
+
+  @ManyToOne(() => Depot, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({ name: 'depot_id' })
+  depot?: Depot | null;
 
   @Column({ name: 'status', type: 'varchar', length: 20, default: UserStatus.ACTIVE })
   status: UserStatus;

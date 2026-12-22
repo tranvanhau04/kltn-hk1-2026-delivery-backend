@@ -256,13 +256,23 @@ export class RoutesService {
         });
         const driverName = driverUser?.fullName ?? r.driverId;
 
-        // 4. Bulk INSERT stops in sequence order
+        // 4. Bulk INSERT stops in sequence order (persisting planned ETA for later MAE/RMSE evaluation)
         const sortedStops = [...r.stops].sort((a, b) => a.sequenceNo - b.sequenceNo);
+        const dayStartUtc = new Date(`${today}T00:00:00.000Z`);
         const stopRows = sortedStops.map((s) => {
           const ord = orderMap.get(s.orderId);
           if (ord && ord.depotId && ord.depotId !== r.depotId) {
             throw new BadRequestException('Đơn hàng không thuộc quyền quản lý của Kho hiện tại');
           }
+          const plannedEtaMin =
+            typeof s.estimatedArrivalMin === 'number' && Number.isFinite(s.estimatedArrivalMin)
+              ? Math.round(s.estimatedArrivalMin)
+              : null;
+          // Convert ICT minutes-from-midnight (UTC+7) to UTC timestamp
+          const predictedEtaAt =
+            plannedEtaMin !== null
+              ? new Date(dayStartUtc.getTime() + (plannedEtaMin - 7 * 60) * 60_000)
+              : null;
           return {
             id: crypto.randomUUID(),
             routeId,
@@ -270,10 +280,24 @@ export class RoutesService {
             sequenceNo: s.sequenceNo,
             status: 'PENDING',
             arrivedAt: null,
+            plannedEtaMin,
+            predictedEtaAt,
+            etaModelVersion: plannedEtaMin !== null ? 'vrp-baseline-v1' : null,
           };
         });
         if (stopRows.length > 0) {
           await queryRunner.manager.insert(Stop, stopRows);
+        }
+
+        // Persist estimated_delivery_at on orders from stop predictions
+        for (const sr of stopRows) {
+          if (sr.predictedEtaAt) {
+            await queryRunner.manager.update(
+              Order,
+              { id: sr.orderId },
+              { estimatedDeliveryAt: sr.predictedEtaAt },
+            );
+          }
         }
 
         // 5. Bulk UPDATE orders status → ASSIGNED and link driverId
@@ -361,12 +385,13 @@ export class RoutesService {
     page: number;
     limit: number;
   }> {
-    const { driverId, status, date } = query;
+    const { depotId, driverId, status, date } = query;
     const page = Math.max(1, Number(query.page) || 1);
     const limit = Math.min(MAX_ROUTES_PAGE_LIMIT, Math.max(1, Number(query.limit) || 20));
 
     const qb = this.routeRepo.createQueryBuilder('route');
 
+    if (depotId) qb.andWhere('route.depotId = :depotId', { depotId });
     if (driverId) qb.andWhere('route.driverId = :driverId', { driverId });
     if (status) qb.andWhere('route.status = :status', { status });
     if (date) qb.andWhere('route.routeDate = :date', { date });

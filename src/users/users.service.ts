@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, Not } from 'typeorm';
@@ -13,6 +14,7 @@ import * as xlsx from 'xlsx';
 import { v4 as uuidv4 } from 'uuid';
 import { User, UserRole, UserStatus } from '../entities/user.entity';
 import { Driver } from '../entities/driver.entity';
+import { Depot } from '../entities/depot.entity';
 import type { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { CreateUserDto, UpdateUserDto, UpdateRoleDto, UpdateStatusDto, QueryUserDto } from './dto';
 
@@ -82,7 +84,22 @@ export class UsersService {
     private readonly userRepo: Repository<User>,
     @InjectRepository(Driver)
     private readonly driverRepo: Repository<Driver>,
+    @Optional()
+    @InjectRepository(Depot)
+    private readonly depotRepo?: Repository<Depot>,
   ) {}
+
+  private async validateDepotExists(depotId: string | null | undefined): Promise<string | null> {
+    const normalized = depotId?.trim() || null;
+    if (!normalized) return null;
+    if (this.depotRepo) {
+      const depot = await this.depotRepo.findOne({ where: { id: normalized } });
+      if (!depot) {
+        throw new BadRequestException(`Hub (depotId='${normalized}') không tồn tại`);
+      }
+    }
+    return normalized;
+  }
 
   /**
    * Get paginated users with filtering and search.
@@ -100,6 +117,10 @@ export class UsersService {
 
     if (query.status) {
       queryBuilder.andWhere('user.status = :status', { status: query.status });
+    }
+
+    if (query.depotId) {
+      queryBuilder.andWhere('user.depotId = :depotId', { depotId: query.depotId });
     }
 
     if (query.search && query.search.trim()) {
@@ -171,6 +192,18 @@ export class UsersService {
     const rawPassword = dto.password || 'SmartExpress@2026';
     const passwordHash = await bcrypt.hash(rawPassword, 10);
 
+    let resolvedDepotId: string | null = null;
+    if (dto.role === UserRole.DISPATCHER) {
+      if (!dto.depotId?.trim()) {
+        throw new BadRequestException(
+          'Tài khoản DISPATCHER bắt buộc phải được gán 1 Hub quản lý (depotId)',
+        );
+      }
+      resolvedDepotId = await this.validateDepotExists(dto.depotId);
+    } else if (dto.depotId) {
+      resolvedDepotId = await this.validateDepotExists(dto.depotId);
+    }
+
     const user = this.userRepo.create({
       id: uuidv4(),
       fullName: dto.fullName,
@@ -178,6 +211,7 @@ export class UsersService {
       phone: dto.phone,
       passwordHash,
       role: dto.role,
+      depotId: resolvedDepotId,
       status: UserStatus.ACTIVE,
     });
 
@@ -212,6 +246,15 @@ export class UsersService {
       user.fullName = dto.fullName;
     }
 
+    if (dto.depotId !== undefined) {
+      if (user.role === UserRole.DISPATCHER && !dto.depotId) {
+        throw new BadRequestException(
+          'Tài khoản DISPATCHER bắt buộc phải được gán 1 Hub quản lý (depotId)',
+        );
+      }
+      user.depotId = await this.validateDepotExists(dto.depotId);
+    }
+
     return await this.userRepo.save(user);
   }
 
@@ -227,6 +270,18 @@ export class UsersService {
     const user = await this.userRepo.findOne({ where: { id } });
     if (!user) {
       throw new NotFoundException(`User with ID '${id}' not found`);
+    }
+
+    if (dto.role === UserRole.DISPATCHER) {
+      const targetDepotId = dto.depotId !== undefined ? dto.depotId : user.depotId;
+      if (!targetDepotId?.trim()) {
+        throw new BadRequestException(
+          'Khi chuyển sang vai trò DISPATCHER, bắt buộc phải gán Hub quản lý (depotId)',
+        );
+      }
+      user.depotId = await this.validateDepotExists(targetDepotId);
+    } else if (dto.depotId !== undefined) {
+      user.depotId = await this.validateDepotExists(dto.depotId);
     }
 
     user.role = dto.role;
